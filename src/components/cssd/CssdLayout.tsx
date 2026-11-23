@@ -1,16 +1,21 @@
 // src/components/cssd/CssdLayout.tsx
 
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  Bell,
   Boxes,
   Building2,
+  CheckCheck,
   Database,
   FileBarChart2,
   Flame,
   LayoutDashboard,
   RotateCcw,
   UserCircle2,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import { useCssdStore } from '../../store/useCssdStore';
 import type { UserRole } from '../../types/cssd';
@@ -34,6 +39,15 @@ interface MenuItem {
   subtitle: string;
   icon: React.ReactNode;
   roles: UserRole[];
+}
+
+interface RoleNotification {
+  id: string;
+  title: string;
+  description: string;
+  time: string;
+  tone: 'blue' | 'emerald' | 'amber' | 'rose';
+  targetMenu: CssdMenuKey;
 }
 
 const MENU_ITEMS: MenuItem[] = [
@@ -101,6 +115,39 @@ export function getDefaultMenuForRole(role: UserRole): CssdMenuKey {
   return 'unit_dashboard';
 }
 
+function playNotificationDing() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+
+    const playTone = (freq: number, startOffset: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
+      gain.gain.setValueAtTime(0.1, ctx.currentTime + startOffset);
+      gain.gain.exponentialRampToValueAtTime(
+        0.001,
+        ctx.currentTime + startOffset + duration
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + duration);
+    };
+
+    // Nada 1 (Ding) lalu Nada 2 (Dong)
+    playTone(784, 0, 0.25);     // G5
+    playTone(1046.5, 0.18, 0.4); // C6
+  } catch {
+    // Abaikan jika browser membatasi autoplay
+  }
+}
+
 interface CssdLayoutProps {
   activeMenu: CssdMenuKey;
   onSelectMenu: (menu: CssdMenuKey) => void;
@@ -112,11 +159,28 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
   onSelectMenu,
   children,
 }) => {
-  const { users, units, currentUserId, switchUser, resetDummyData } =
-    useCssdStore();
+  const {
+    users,
+    units,
+    currentUserId,
+    handoverTransactions,
+    handoverTransactionItems,
+    switchUser,
+    resetDummyData,
+  } = useCssdStore();
 
-  const currentUser =
-    users.find((u) => u.id === currentUserId) ?? users[0];
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [readIdsByUser, setReadIdsByUser] = useState<Record<string, string[]>>(
+    {}
+  );
+  const [popupToast, setPopupToast] = useState<RoleNotification | null>(null);
+
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const seenIdsRef = useRef<Record<string, Set<string>>>({});
+
+  const currentUser = users.find((u) => u.id === currentUserId) ?? users[0];
+  const isCssd = currentUser?.role === 'CSSD' || currentUser?.role === 'ADMIN';
   const currentUnit = currentUser?.unitId
     ? units.find((u) => u.id === currentUser.unitId)
     : null;
@@ -127,9 +191,219 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
   const currentMenuObj =
     allowedMenus.find((m) => m.key === activeMenu) ?? allowedMenus[0];
 
+  // Susun daftar notifikasi sesuai role aktif (CSSD/Admin vs Unit)
+  const notifications = useMemo<RoleNotification[]>(() => {
+    if (!currentUser) return [];
+    const list: RoleNotification[] = [];
+
+    for (const trx of handoverTransactions) {
+      const fromUnit = units.find((u) => u.id === trx.fromUnitId);
+      const toUnit = units.find((u) => u.id === trx.toUnitId);
+      const hasShortage = handoverTransactionItems.some(
+        (item) => item.transactionId === trx.id && item.discrepancyQty > 0
+      );
+      const timeStr = new Date(trx.transactionAt).toLocaleString('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      if (isCssd) {
+        if (
+          trx.status === 'PENDING_CSSD_APPROVAL' &&
+          trx.transactionType === 'HANDOVER_TO_CSSD'
+        ) {
+          list.push({
+            id: `${trx.id}-cssd-dirty`,
+            title: `Penyerahan Alat Kotor (${fromUnit?.code ?? 'Unit'})`,
+            description: `${trx.transactionNo} oleh ${trx.handedOverBy} menunggu verifikasi & approve CSSD.`,
+            time: timeStr,
+            tone: 'amber',
+            targetMenu: 'cssd_handover',
+          });
+        } else if (
+          trx.status === 'PENDING_CSSD_APPROVAL' &&
+          trx.transactionType === 'PICKUP_FROM_CSSD'
+        ) {
+          list.push({
+            id: `${trx.id}-cssd-pickup`,
+            title: `Permintaan Alat Steril (${toUnit?.code ?? 'Unit'})`,
+            description: `${trx.transactionNo} oleh ${trx.receivedBy} menunggu distribusi CSSD.`,
+            time: timeStr,
+            tone: 'blue',
+            targetMenu: 'cssd_handover',
+          });
+        }
+
+        if (
+          hasShortage &&
+          trx.transactionType === 'HANDOVER_TO_CSSD' &&
+          Boolean(trx.pendingFollowUpBy)
+        ) {
+          list.push({
+            id: `${trx.id}-cssd-approve-followup-${trx.pendingFollowUpBy}`,
+            title: `Susulan Alat Kotor (${fromUnit?.code ?? 'Unit'})`,
+            description: `${trx.transactionNo} — Susulan diajukan ${trx.pendingFollowUpBy}, menunggu approve CSSD.`,
+            time: timeStr,
+            tone: 'amber',
+            targetMenu: 'cssd_handover',
+          });
+        }
+
+        if (
+          hasShortage &&
+          trx.transactionType === 'PICKUP_FROM_CSSD' &&
+          !trx.pendingFollowUpBy
+        ) {
+          list.push({
+            id: `${trx.id}-cssd-need-followup`,
+            title: `Kekurangan Distribusi Steril (${toUnit?.code ?? 'Unit'})`,
+            description: `${trx.transactionNo} memiliki selisih item. CSSD perlu menyerahkan susulan.`,
+            time: timeStr,
+            tone: 'rose',
+            targetMenu: 'cssd_handover',
+          });
+        }
+      } else if (currentUser.unitId) {
+        const myUnitId = currentUser.unitId;
+
+        if (
+          trx.status === 'DISTRIBUTED_PENDING_UNIT' &&
+          trx.toUnitId === myUnitId
+        ) {
+          list.push({
+            id: `${trx.id}-unit-receipt`,
+            title: 'Alat Steril Dikirim CSSD',
+            description: `${trx.transactionNo} telah didistribusikan CSSD. Klik untuk Approve Penerimaan Unit.`,
+            time: timeStr,
+            tone: 'emerald',
+            targetMenu: 'unit_handover',
+          });
+        }
+
+        if (
+          hasShortage &&
+          trx.transactionType === 'PICKUP_FROM_CSSD' &&
+          Boolean(trx.pendingFollowUpBy) &&
+          trx.toUnitId === myUnitId
+        ) {
+          list.push({
+            id: `${trx.id}-unit-approve-followup-${trx.pendingFollowUpBy}`,
+            title: 'Susulan Steril dari CSSD',
+            description: `${trx.transactionNo} — Susulan diserahkan ${trx.pendingFollowUpBy}, menunggu approve Unit.`,
+            time: timeStr,
+            tone: 'amber',
+            targetMenu: 'unit_handover',
+          });
+        }
+
+        if (
+          hasShortage &&
+          trx.transactionType === 'HANDOVER_TO_CSSD' &&
+          !trx.pendingFollowUpBy &&
+          trx.fromUnitId === myUnitId
+        ) {
+          list.push({
+            id: `${trx.id}-unit-need-followup`,
+            title: 'Selisih Penyerahan Alat Kotor',
+            description: `${trx.transactionNo} tercatat kurang item. Unit perlu menyerahkan susulan.`,
+            time: timeStr,
+            tone: 'rose',
+            targetMenu: 'unit_handover',
+          });
+        }
+      }
+    }
+
+    return list;
+  }, [
+    currentUser,
+    isCssd,
+    handoverTransactions,
+    handoverTransactionItems,
+    units,
+  ]);
+
+  const userKey = currentUser?.id ?? 'default';
+  const readIds = readIdsByUser[userKey] ?? [];
+
+  const unreadNotifications = useMemo(
+    () => notifications.filter((n) => !readIds.includes(n.id)),
+    [notifications, readIds]
+  );
+
+  // Deteksi notifikasi baru masuk -> tampilkan Popup Toast + bunyi "ding" halus
+  useEffect(() => {
+    const existingSet = seenIdsRef.current[userKey];
+    if (!existingSet) {
+      seenIdsRef.current[userKey] = new Set(notifications.map((n) => n.id));
+      return;
+    }
+
+    const newlyArrived = notifications.filter((n) => !existingSet.has(n.id));
+    if (newlyArrived.length > 0) {
+      for (const item of newlyArrived) {
+        existingSet.add(item.id);
+      }
+      setPopupToast(newlyArrived[0]);
+      if (!isMuted) {
+        playNotificationDing();
+      }
+    }
+  }, [notifications, userKey, isMuted]);
+
+  // Auto-tutup popup toast setelah 5 detik
+  useEffect(() => {
+    if (!popupToast) return;
+    const timer = setTimeout(() => setPopupToast(null), 5000);
+    return () => clearTimeout(timer);
+  }, [popupToast]);
+
+  // Tutup dropdown saat klik di luar area lonceng
+  useEffect(() => {
+    if (!notifOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        dropdownRef.current &&
+        !dropdownRef.current.contains(e.target as Node)
+      ) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [notifOpen]);
+
+  const markAsRead = (notifId: string) => {
+    setReadIdsByUser((prev) => {
+      const current = prev[userKey] ?? [];
+      if (current.includes(notifId)) return prev;
+      return { ...prev, [userKey]: [...current, notifId] };
+    });
+  };
+
+  const markAllAsRead = () => {
+    setReadIdsByUser((prev) => ({
+      ...prev,
+      [userKey]: Array.from(
+        new Set([...(prev[userKey] ?? []), ...notifications.map((n) => n.id)])
+      ),
+    }));
+  };
+
+  const handleClickNotification = (notif: RoleNotification) => {
+    markAsRead(notif.id);
+    setNotifOpen(false);
+    setPopupToast(null);
+    onSelectMenu(notif.targetMenu);
+  };
+
   const handleSwitchUser = (nextUserId: string) => {
     const nextUser = users.find((u) => u.id === nextUserId);
     if (!nextUser) return;
+    setNotifOpen(false);
+    setPopupToast(null);
     switchUser(nextUserId);
     onSelectMenu(getDefaultMenuForRole(nextUser.role));
   };
@@ -152,6 +426,117 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {/* Lonceng Notifikasi + Dropdown */}
+            <div ref={dropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-label="Buka notifikasi aktivitas"
+                className="relative inline-flex h-9 w-9 items-center justify-center rounded-lg border border-blue-800 bg-[#153B8A] text-blue-100 transition hover:bg-[#1C49A8]"
+              >
+                <Bell className="h-4 w-4" />
+                {unreadNotifications.length > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white ring-2 ring-[#0F2C69]">
+                    {unreadNotifications.length > 9
+                      ? '9+'
+                      : unreadNotifications.length}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xl sm:w-96">
+                  <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-bold text-[#0F2C69]">
+                        Notifikasi Aktivitas ({unreadNotifications.length} baru)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {isCssd
+                          ? 'Antrean verifikasi & susulan CSSD'
+                          : `Aktivitas untuk ${currentUnit?.code ?? 'Unit Anda'}`}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsMuted((m) => !m)}
+                        title={
+                          isMuted ? 'Aktifkan bunyi notif' : 'Bisukan bunyi notif'
+                        }
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+                      >
+                        {isMuted ? (
+                          <VolumeX className="h-3.5 w-3.5 text-rose-600" />
+                        ) : (
+                          <Volume2 className="h-3.5 w-3.5 text-emerald-600" />
+                        )}
+                      </button>
+                      {unreadNotifications.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={markAllAsRead}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#1D6FD8] hover:bg-blue-50"
+                        >
+                          <CheckCheck className="h-3.5 w-3.5" />
+                          Tandai Dibaca
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
+                    {notifications.length === 0 ? (
+                      <div className="px-4 py-8 text-center text-xs text-slate-400">
+                        Belum ada notifikasi aktivitas yang perlu ditindaklanjuti.
+                      </div>
+                    ) : (
+                      notifications.map((notif) => {
+                        const isUnread = !readIds.includes(notif.id);
+                        const dotColor =
+                          notif.tone === 'rose'
+                            ? 'bg-rose-500'
+                            : notif.tone === 'amber'
+                              ? 'bg-amber-500'
+                              : notif.tone === 'emerald'
+                                ? 'bg-emerald-500'
+                                : 'bg-blue-500';
+                        return (
+                          <button
+                            key={notif.id}
+                            type="button"
+                            onClick={() => handleClickNotification(notif)}
+                            className={`flex w-full items-start gap-2.5 px-3.5 py-3 text-left transition hover:bg-slate-50 ${
+                              isUnread ? 'bg-blue-50/40' : 'bg-white'
+                            }`}
+                          >
+                            <span
+                              className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                                isUnread ? dotColor : 'bg-slate-300'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-bold text-slate-900">
+                                  {notif.title}
+                                </span>
+                                <span className="shrink-0 text-[10px] text-slate-400">
+                                  {notif.time}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11px] leading-snug text-slate-600">
+                                {notif.description}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="flex items-center gap-2 rounded-lg border border-blue-800 bg-[#153B8A] px-2.5 py-1.5">
               <UserCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
               <span className="hidden text-xs text-blue-200 sm:inline">
@@ -187,6 +572,9 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
               type="button"
               onClick={() => {
                 resetDummyData();
+                setReadIdsByUser({});
+                seenIdsRef.current = {};
+                setPopupToast(null);
                 onSelectMenu('cssd_dashboard');
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-blue-800 bg-[#153B8A] px-3 py-1.5 text-xs font-medium text-blue-100 transition hover:bg-[#1C49A8]"
@@ -223,6 +611,8 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
           <nav className="flex gap-1.5 overflow-x-auto p-3 md:flex-col">
             {allowedMenus.map((item) => {
               const isActive = item.key === currentMenuObj?.key;
+              const isHandoverMenu =
+                item.key === 'cssd_handover' || item.key === 'unit_handover';
               return (
                 <button
                   key={item.key}
@@ -241,9 +631,16 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
                   >
                     {item.icon}
                   </span>
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold leading-tight">
-                      {item.label}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate text-sm font-semibold leading-tight">
+                        {item.label}
+                      </span>
+                      {isHandoverMenu && unreadNotifications.length > 0 && (
+                        <span className="inline-flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full bg-rose-500 px-1.5 text-[10px] font-bold text-white">
+                          {unreadNotifications.length}
+                        </span>
+                      )}
                     </div>
                     <div className="truncate text-[11px] text-slate-500">
                       {item.subtitle}
@@ -265,6 +662,37 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
           {children}
         </main>
       </div>
+
+      {/* Popup Toast Aktivitas Baru */}
+      {popupToast && (
+        <div className="fixed bottom-5 right-5 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-blue-200 bg-white p-3.5 shadow-2xl ring-1 ring-slate-900/5">
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-[#1D6FD8]">
+              <Bell className="h-4 w-4" />
+            </div>
+            <button
+              type="button"
+              onClick={() => handleClickNotification(popupToast)}
+              className="min-w-0 flex-1 text-left"
+            >
+              <div className="text-xs font-bold text-[#0F2C69]">
+                {popupToast.title}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-slate-600">
+                {popupToast.description}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPopupToast(null)}
+              aria-label="Tutup notifikasi"
+              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <ToastBanner />
     </div>

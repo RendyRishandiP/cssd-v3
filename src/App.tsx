@@ -1,6 +1,6 @@
 // src/App.tsx
 
-import { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CssdLayout,
   getDefaultMenuForRole,
@@ -10,20 +10,51 @@ import { AdminMasterPage } from './pages/cssd/AdminMasterPage';
 import { CssdDashboardPage } from './pages/cssd/CssdDashboardPage';
 import { HandoverPage } from './pages/cssd/HandoverPage';
 import { InventoryPage } from './pages/cssd/InventoryPage';
+import { LoginPage } from './pages/cssd/LoginPage';
 import { ProcessingPage } from './pages/cssd/ProcessingPage';
 import { ReportsPage } from './pages/cssd/ReportsPage';
 import { UnitDashboardPage } from './pages/cssd/UnitDashboardPage';
-import { useCssdStore } from './store/useCssdStore';
+import { useAuthStore } from './store/useAuthStore';
 
-export function App() {
-  const { users, currentUserId } = useCssdStore();
-  const currentUser = users.find((u) => u.id === currentUserId) ?? users[0];
+export const App: React.FC = () => {
+  const {
+    authUser,
+    isCheckingSession,
+    restoreSession,
+    syncFromServer,
+  } = useAuthStore();
 
-  const [activeMenu, setActiveMenu] = useState<CssdMenuKey>(() =>
-    getDefaultMenuForRole(currentUser?.role ?? 'ADMIN')
-  );
+  const [activeMenu, setActiveMenu] = useState<CssdMenuKey>('cssd_dashboard');
 
-  const renderPage = () => {
+  useEffect(() => {
+    void restoreSession();
+  }, [restoreSession]);
+
+  useEffect(() => {
+    if (!authUser) return;
+    setActiveMenu(getDefaultMenuForRole(authUser.role));
+
+    // Sinkronisasi otomatis setiap 10 detik agar notifikasi & bunyi real-time antar-unit
+    const timer = window.setInterval(() => {
+      void syncFromServer(true);
+    }, 10000);
+
+    return () => window.clearInterval(timer);
+  }, [authUser?.id, authUser?.role, syncFromServer]);
+
+  if (isCheckingSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F4F7FB] text-sm font-medium text-slate-600">
+        Memuat sesi &amp; data CSSD dari server...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <LoginPage />;
+  }
+
+  const renderContent = () => {
     switch (activeMenu) {
       case 'admin_master':
         return <AdminMasterPage />;
@@ -42,15 +73,19 @@ export function App() {
       case 'unit_handover':
         return <HandoverPage />;
       default:
-        return <CssdDashboardPage />;
+        return getDefaultMenuForRole(authUser.role) === 'unit_dashboard' ? (
+          <UnitDashboardPage />
+        ) : (
+          <CssdDashboardPage />
+        );
     }
   };
 
   return (
     <CssdLayout activeMenu={activeMenu} onSelectMenu={setActiveMenu}>
-      {renderPage()}
+      {renderContent()}
     </CssdLayout>
   );
-}
+};
 
 export default App;
