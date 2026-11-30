@@ -1,7 +1,7 @@
 // src/store/useCssdStore.ts
 
 import { create } from 'zustand';
-import { createInitialCssdData } from '../data/cssdDummyData';
+import { ApiError, cssdApi } from '../lib/cssdApi';
 import type {
   BmhpImportExportRow,
   BmhpItem,
@@ -18,10 +18,10 @@ import type {
   PackagingType,
   SetComponent,
   SetOwnershipType,
+  SingleInstrument,
   SterilizationMethod,
   ToastMessage,
   ToastType,
-  TransactionType,
   Unit,
   UnitCategory,
   UnitImportExportRow,
@@ -29,15 +29,128 @@ import type {
   UserImportExportRow,
   UserRole,
 } from '../types/cssd';
+import {
+  findCssdUnitId,
+  findUnitById,
+  isCssdUnit,
+  normalizeId,
+  resolveUnitNumericId,
+  sameId,
+  toOptionalNumericId,
+} from '../utils/cssdHelpers';
 
 const uid = (prefix: string) =>
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
+function normalizeUnit(u: Unit): Unit {
+  return { ...u, id: normalizeId(u.id) };
+}
+
+function normalizeUser(u: User): User {
+  return {
+    ...u,
+    id: normalizeId(u.id),
+    unitId: u.unitId !== null && u.unitId !== undefined ? normalizeId(u.unitId) : null,
+  };
+}
+
+function normalizeSet(s: InstrumentSet): InstrumentSet {
+  return {
+    ...s,
+    id: normalizeId(s.id),
+    currentUnitId: normalizeId(s.currentUnitId),
+    ownerUnitId:
+      s.ownerUnitId !== null && s.ownerUnitId !== undefined
+        ? normalizeId(s.ownerUnitId)
+        : null,
+  };
+}
+
+function normalizeComponent(c: SetComponent): SetComponent {
+  return {
+    ...c,
+    id: normalizeId(c.id),
+    instrumentSetId: normalizeId(c.instrumentSetId),
+  };
+}
+
+function normalizeBmhp(b: BmhpItem): BmhpItem {
+  return {
+    ...b,
+    id: normalizeId(b.id),
+    currentUnitId: normalizeId(b.currentUnitId),
+  };
+}
+
+function normalizeSingleInstrument(s: SingleInstrument): SingleInstrument {
+  const sterile = Number(s.sterileStock) || 0;
+  const inUse = Number(s.inUseStock) || 0;
+  const dirty = Number(s.dirtyStock) || 0;
+  const processing = Number(s.processingStock) || 0;
+  return {
+    ...s,
+    id: normalizeId(s.id),
+    sterileStock: sterile,
+    inUseStock: inUse,
+    dirtyStock: dirty,
+    processingStock: processing,
+    totalStock: sterile + inUse + dirty + processing,
+    minStock: Number(s.minStock) || 0,
+  };
+}
+
+function normalizeTransaction(t: HandoverTransaction): HandoverTransaction {
+  return {
+    ...t,
+    id: normalizeId(t.id),
+    targetSetId:
+      t.targetSetId !== null && t.targetSetId !== undefined
+        ? normalizeId(t.targetSetId)
+        : null,
+    fromUnitId: normalizeId(t.fromUnitId),
+    toUnitId: normalizeId(t.toUnitId),
+    createdByUserId: normalizeId(t.createdByUserId),
+  };
+}
+
+function normalizeTransactionItem(
+  i: HandoverTransactionItem
+): HandoverTransactionItem {
+  return {
+    ...i,
+    id: normalizeId(i.id),
+    transactionId: normalizeId(i.transactionId),
+    instrumentSetId:
+      i.instrumentSetId !== null && i.instrumentSetId !== undefined
+        ? normalizeId(i.instrumentSetId)
+        : null,
+    setComponentId:
+      i.setComponentId !== null && i.setComponentId !== undefined
+        ? normalizeId(i.setComponentId)
+        : null,
+    bmhpItemId:
+      i.bmhpItemId !== null && i.bmhpItemId !== undefined
+        ? normalizeId(i.bmhpItemId)
+        : null,
+    singleInstrumentId:
+      i.singleInstrumentId !== null && i.singleInstrumentId !== undefined
+        ? normalizeId(i.singleInstrumentId)
+        : null,
+  };
+}
 
 export interface CreateHandoverItemInput {
   itemType: HandoverItemType;
   instrumentSetId: string | null;
   setComponentId: string | null;
   bmhpItemId: string | null;
+  singleInstrumentId?: string | null;
   itemNameSnapshot: string;
   expectedQty: number;
   submittedQty: number;
@@ -49,7 +162,7 @@ export interface CreateHandoverItemInput {
 export interface RequestDirtyHandoverPayload {
   fromUnitId: string;
   handedOverBy: string;
-  targetSetId: string;
+  targetSetId: string | null;
   formCategory: HandoverFormCategory;
   sterilizationMethod: SterilizationMethod;
   packagingType?: PackagingType | null;
@@ -107,7 +220,6 @@ export interface SubmitFollowUpPayload {
   transactionId: string;
   submittedBy: string;
   followUpNotes?: string;
-  // Key = transactionItemId, Value = tambahan qty sisa yang diserahkan unit
   addedQtyByItemId: Record<string, number>;
 }
 
@@ -116,11 +228,11 @@ export interface ApproveFollowUpPayload {
   verifiedBy: string;
   cssdShift?: CssdShift;
   notes?: string;
-  // Key = transactionItemId, Value = qty susulan yang disetujui CSSD
   approvedQtyByItemId: Record<string, number>;
 }
 
-interface CssdStore extends CssdStateData {
+interface CssdStore extends Omit<CssdStateData, 'singleInstruments'> {
+  singleInstruments: SingleInstrument[];
   currentUserId: string;
   toast: ToastMessage | null;
 
@@ -128,8 +240,8 @@ interface CssdStore extends CssdStateData {
   showToast: (message: string, type?: ToastType) => void;
   clearToast: () => void;
   resetDummyData: () => void;
+  refreshFromServer: () => Promise<void>;
 
-  // Master Data CRUD (Create, Update, Delete)
   addUnit: (input: { code: string; name: string; category: UnitCategory }) => void;
   updateUnit: (
     unitId: string,
@@ -204,6 +316,43 @@ interface CssdStore extends CssdStateData {
   deleteBmhpItem: (bmhpId: string) => void;
   updateBmhpStock: (bmhpId: string, newStock: number) => void;
 
+  addSingleInstrument: (input: {
+    code: string;
+    name: string;
+    brand: string;
+    category: string;
+    unitMeasure: string;
+    sterileStock: number;
+    minStock: number;
+    sterileExpiredAt: string | null;
+    notes?: string;
+  }) => void;
+  updateSingleInstrument: (
+    id: string,
+    input: {
+      code: string;
+      name: string;
+      brand: string;
+      category: string;
+      unitMeasure: string;
+      sterileStock: number;
+      inUseStock?: number;
+      dirtyStock?: number;
+      processingStock?: number;
+      minStock: number;
+      sterileExpiredAt: string | null;
+      notes?: string;
+    }
+  ) => void;
+  deleteSingleInstrument: (id: string) => void;
+  updateSingleInstrumentStock: (id: string, sterileStock: number) => void;
+  processSingleInstrumentStage: (
+    id: string,
+    action: 'START_PROCESSING' | 'MARK_STERILE',
+    qty: number,
+    sterileExpiredAt?: string | null
+  ) => void;
+
   addUser: (input: {
     username: string;
     fullName: string;
@@ -222,7 +371,6 @@ interface CssdStore extends CssdStateData {
   deleteUser: (userId: string) => void;
   toggleUserActive: (userId: string) => void;
 
-  // Bulk Import
   importUnits: (rows: UnitImportExportRow[]) => number;
   importInstrumentSetsWithComponents: (
     rows: InstrumentSetComponentImportExportRow[]
@@ -230,7 +378,6 @@ interface CssdStore extends CssdStateData {
   importBmhpItems: (rows: BmhpImportExportRow[]) => number;
   importUsers: (rows: UserImportExportRow[]) => number;
 
-  // Operasional CSSD
   updateSetStatus: (
     setId: string,
     status: InstrumentSetStatus,
@@ -238,14 +385,9 @@ interface CssdStore extends CssdStateData {
     notes?: string
   ) => void;
 
-  // Workflow Approval 2 Arah & Pelunasan Susulan di Dokumen yang Sama
-  requestHandoverToCssd: (
-    payload: RequestDirtyHandoverPayload
-  ) => HandoverTransaction;
+  requestHandoverToCssd: (payload: RequestDirtyHandoverPayload) => void;
   approveDirtyHandoverByCssd: (payload: ApproveDirtyHandoverPayload) => void;
-  requestSterilePickupFromCssd: (
-    payload: RequestSterilePickupPayload
-  ) => HandoverTransaction;
+  requestSterilePickupFromCssd: (payload: RequestSterilePickupPayload) => void;
   approveAndDistributeByCssd: (payload: ApproveDistributePayload) => void;
   approveSterileReceiptByUnit: (payload: ApproveUnitReceiptPayload) => void;
   submitFollowUpHandover: (payload: SubmitFollowUpPayload) => void;
@@ -253,23 +395,22 @@ interface CssdStore extends CssdStateData {
   cancelHandoverTransaction: (transactionId: string, reason?: string) => void;
 }
 
-function buildTransactionNo(count: number, type: TransactionType): string {
-  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const seq = String(count + 1).padStart(3, '0');
-  const prefix = type === 'HANDOVER_TO_CSSD' ? 'TRX-KOTOR' : 'TRX-STERIL';
-  return `${prefix}-${datePart}-${seq}`;
-}
-
 export const useCssdStore = create<CssdStore>((set, get) => ({
-  ...createInitialCssdData(),
-  currentUserId: 'usr-admin',
+  units: [],
+  users: [],
+  instrumentSets: [],
+  setComponents: [],
+  bmhpItems: [],
+  singleInstruments: [],
+  handoverTransactions: [],
+  handoverTransactionItems: [],
+  currentUserId: '',
   toast: null,
 
   switchUser: (userId) => {
-    const user = get().users.find((u) => u.id === userId);
+    const user = get().users.find((u) => sameId(u.id, userId));
     if (!user) return;
-    set({ currentUserId: userId });
-    get().showToast(`Beralih ke akun ${user.fullName} (${user.role})`, 'info');
+    set({ currentUserId: normalizeId(user.id) });
   },
 
   showToast: (message, type = 'success') => {
@@ -285,9 +426,28 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   clearToast: () => set({ toast: null }),
 
   resetDummyData: () => {
-    const fresh = createInitialCssdData();
-    set({ ...fresh, currentUserId: 'usr-admin' });
-    get().showToast('Data simulasi CSSD berhasil di-reset ke kondisi awal.', 'info');
+    void get().refreshFromServer();
+  },
+
+  refreshFromServer: async () => {
+    const data = await cssdApi.bootstrap();
+    set({
+      currentUserId: normalizeId(data.currentUser?.id),
+      units: (data.units ?? []).map(normalizeUnit),
+      users: (data.users ?? []).map(normalizeUser),
+      instrumentSets: (data.instrumentSets ?? []).map(normalizeSet),
+      setComponents: (data.setComponents ?? []).map(normalizeComponent),
+      bmhpItems: (data.bmhpItems ?? []).map(normalizeBmhp),
+      singleInstruments: (data.singleInstruments ?? []).map(
+        normalizeSingleInstrument
+      ),
+      handoverTransactions: (data.handoverTransactions ?? []).map(
+        normalizeTransaction
+      ),
+      handoverTransactionItems: (data.handoverTransactionItems ?? []).map(
+        normalizeTransactionItem
+      ),
+    });
   },
 
   // ==========================================
@@ -295,57 +455,75 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   // ==========================================
 
   addUnit: (input) => {
-    const now = new Date().toISOString();
-    const newUnit: Unit = {
-      id: uid('unit'),
-      code: input.code.trim().toUpperCase(),
-      name: input.name.trim(),
-      category: input.category,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    set((s) => ({ units: [...s.units, newUnit] }));
-    get().showToast(`Unit ${newUnit.code} — ${newUnit.name} berhasil ditambahkan.`);
+    void (async () => {
+      try {
+        const res = await cssdApi.createUnit({
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category,
+        });
+        set((s) => ({ units: [...s.units, normalizeUnit(res.data)] }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal menambahkan unit.'), 'error');
+      }
+    })();
   },
 
   updateUnit: (unitId, input) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      units: s.units.map((u) =>
-        u.id === unitId
-          ? {
-              ...u,
-              code: input.code.trim().toUpperCase(),
-              name: input.name.trim(),
-              category: input.category,
-              updatedAt: now,
-            }
-          : u
-      ),
-    }));
-    get().showToast('Data unit berhasil diperbarui.');
+    void (async () => {
+      try {
+        const res = await cssdApi.updateUnit(normalizeId(unitId), {
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category,
+        });
+        const updated = normalizeUnit(res.data);
+        set((s) => ({
+          units: s.units.map((u) => (sameId(u.id, unitId) ? updated : u)),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal memperbarui unit.'), 'error');
+      }
+    })();
   },
 
   deleteUnit: (unitId) => {
-    if (unitId === 'unit-cssd') {
+    const target = findUnitById(get().units, unitId);
+    if (isCssdUnit(target)) {
       get().showToast('Unit Instalasi CSSD Pusat tidak dapat dihapus.', 'warning');
       return;
     }
-    set((s) => ({
-      units: s.units.filter((u) => u.id !== unitId),
-    }));
-    get().showToast('Unit berhasil dihapus.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteUnit(normalizeId(unitId));
+        set((s) => ({
+          units: s.units.filter((u) => !sameId(u.id, unitId)),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal menghapus unit.'), 'warning');
+      }
+    })();
   },
 
   toggleUnitActive: (unitId) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      units: s.units.map((u) =>
-        u.id === unitId ? { ...u, isActive: !u.isActive, updatedAt: now } : u
-      ),
-    }));
-    get().showToast('Status aktif unit diperbarui.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.toggleUnitActive(normalizeId(unitId));
+        const updated = normalizeUnit(res.data);
+        set((s) => ({
+          units: s.units.map((u) => (sameId(u.id, unitId) ? updated : u)),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui status aktif unit.'),
+          'error'
+        );
+      }
+    })();
   },
 
   // ==========================================
@@ -353,111 +531,174 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   // ==========================================
 
   addInstrumentSet: (input) => {
-    const now = new Date().toISOString();
-    const setId = uid('set');
-    const ownershipType: SetOwnershipType = input.ownershipType ?? 'CSSD';
-    const ownerUnitId =
-      ownershipType === 'UNIT'
-        ? input.ownerUnitId || input.currentUnitId
-        : null;
+    void (async () => {
+      try {
+        const units = get().units;
+        const resolvedCurrentUnitId = resolveUnitNumericId(
+          input.currentUnitId,
+          units
+        );
+        if (resolvedCurrentUnitId === null) {
+          get().showToast(
+            'Data master unit belum dimuat. Klik Sinkronkan lalu coba lagi.',
+            'warning'
+          );
+          return;
+        }
 
-    const newSet: InstrumentSet = {
-      id: setId,
-      code: input.code.trim().toUpperCase(),
-      name: input.name.trim(),
-      category: input.category.trim(),
-      status: input.status,
-      currentUnitId: input.currentUnitId,
-      ownershipType,
-      ownerUnitId,
-      sterileExpiredAt: input.sterileExpiredAt || null,
-      notes: input.notes?.trim() || null,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    };
+        const ownershipType: SetOwnershipType = input.ownershipType ?? 'CSSD';
+        const resolvedOwnerUnitId =
+          ownershipType === 'UNIT'
+            ? resolveUnitNumericId(input.ownerUnitId ?? input.currentUnitId, units)
+            : null;
 
-    const newComponents: SetComponent[] = input.components.map((c) => ({
-      id: uid('cmp'),
-      instrumentSetId: setId,
-      itemCode: c.itemCode.trim().toUpperCase(),
-      itemName: c.itemName.trim(),
-      expectedQty: Math.max(1, c.expectedQty),
-      unitMeasure: c.unitMeasure.trim() || 'Pcs',
-      notes: null,
-      createdAt: now,
-      updatedAt: now,
-    }));
+        const res = await cssdApi.createInstrumentSet({
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category.trim(),
+          status: input.status,
+          currentUnitId: resolvedCurrentUnitId,
+          ownershipType,
+          ownerUnitId: resolvedOwnerUnitId,
+          sterileExpiredAt: input.sterileExpiredAt || null,
+          notes: input.notes?.trim() || null,
+          components: input.components.map((c) => ({
+            itemCode: c.itemCode.trim().toUpperCase(),
+            itemName: c.itemName.trim(),
+            expectedQty: Math.max(1, c.expectedQty),
+            unitMeasure: c.unitMeasure.trim() || 'Pcs',
+          })),
+        });
 
-    set((s) => ({
-      instrumentSets: [newSet, ...s.instrumentSets],
-      setComponents: [...s.setComponents, ...newComponents],
-    }));
-
-    const ownerLabel = ownershipType === 'UNIT' ? 'Milik Unit' : 'Milik CSSD';
-    get().showToast(
-      `Set ${newSet.code} (${ownerLabel}, ${newComponents.length} komponen) berhasil ditambahkan.`
-    );
+        set((s) => ({
+          instrumentSets: [normalizeSet(res.data), ...s.instrumentSets],
+          setComponents: [
+            ...s.setComponents,
+            ...(res.components ?? []).map(normalizeComponent),
+          ],
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menambahkan set instrumen.'),
+          'error'
+        );
+      }
+    })();
   },
 
   updateInstrumentSet: (setId, input) => {
-    const now = new Date().toISOString();
-    const ownerUnitId =
-      input.ownershipType === 'UNIT'
-        ? input.ownerUnitId || input.currentUnitId
-        : null;
+    void (async () => {
+      try {
+        const units = get().units;
+        const resolvedCurrentUnitId = resolveUnitNumericId(
+          input.currentUnitId,
+          units
+        );
+        if (resolvedCurrentUnitId === null) {
+          get().showToast(
+            'Data master unit belum dimuat. Klik Sinkronkan lalu coba lagi.',
+            'warning'
+          );
+          return;
+        }
 
-    set((s) => ({
-      instrumentSets: s.instrumentSets.map((item) =>
-        item.id === setId
-          ? {
-              ...item,
-              code: input.code.trim().toUpperCase(),
-              name: input.name.trim(),
-              category: input.category.trim(),
-              currentUnitId: input.currentUnitId,
-              ownershipType: input.ownershipType,
-              ownerUnitId,
-              status: input.status,
-              sterileExpiredAt: input.sterileExpiredAt || null,
-              updatedAt: now,
-            }
-          : item
-      ),
-    }));
-    get().showToast('Data set instrumen berhasil diperbarui.');
+        const resolvedOwnerUnitId =
+          input.ownershipType === 'UNIT'
+            ? resolveUnitNumericId(input.ownerUnitId ?? input.currentUnitId, units)
+            : null;
+
+        const res = await cssdApi.updateInstrumentSet(normalizeId(setId), {
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category.trim(),
+          currentUnitId: resolvedCurrentUnitId,
+          ownershipType: input.ownershipType,
+          ownerUnitId: resolvedOwnerUnitId,
+          status: input.status,
+          sterileExpiredAt: input.sterileExpiredAt || null,
+        });
+
+        const updated = normalizeSet(res.data);
+        set((s) => ({
+          instrumentSets: s.instrumentSets.map((item) =>
+            sameId(item.id, setId) ? updated : item
+          ),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui set instrumen.'),
+          'error'
+        );
+      }
+    })();
   },
 
   deleteInstrumentSet: (setId) => {
-    set((s) => ({
-      instrumentSets: s.instrumentSets.filter((item) => item.id !== setId),
-      setComponents: s.setComponents.filter((c) => c.instrumentSetId !== setId),
-    }));
-    get().showToast('Set instrumen beserta komponennya berhasil dihapus.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteInstrumentSet(normalizeId(setId));
+        set((s) => ({
+          instrumentSets: s.instrumentSets.filter(
+            (item) => !sameId(item.id, setId)
+          ),
+          setComponents: s.setComponents.filter(
+            (c) => !sameId(c.instrumentSetId, setId)
+          ),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menghapus set instrumen.'),
+          'warning'
+        );
+      }
+    })();
   },
 
   addSetComponent: (input) => {
-    const now = new Date().toISOString();
-    const newComp: SetComponent = {
-      id: uid('cmp'),
-      instrumentSetId: input.instrumentSetId,
-      itemCode: input.itemCode.trim().toUpperCase(),
-      itemName: input.itemName.trim(),
-      expectedQty: Math.max(1, input.expectedQty),
-      unitMeasure: input.unitMeasure.trim() || 'Pcs',
-      notes: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    set((s) => ({ setComponents: [...s.setComponents, newComp] }));
-    get().showToast(`Komponen "${newComp.itemName}" ditambahkan ke set.`);
+    void (async () => {
+      try {
+        const res = await cssdApi.createSetComponent(
+          normalizeId(input.instrumentSetId),
+          {
+            itemCode: input.itemCode.trim().toUpperCase(),
+            itemName: input.itemName.trim(),
+            expectedQty: Math.max(1, input.expectedQty),
+            unitMeasure: input.unitMeasure.trim() || 'Pcs',
+          }
+        );
+        set((s) => ({
+          setComponents: [...s.setComponents, normalizeComponent(res.data)],
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menambahkan komponen set.'),
+          'error'
+        );
+      }
+    })();
   },
 
   deleteSetComponent: (componentId) => {
-    set((s) => ({
-      setComponents: s.setComponents.filter((c) => c.id !== componentId),
-    }));
-    get().showToast('Komponen dihapus dari set.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteSetComponent(normalizeId(componentId));
+        set((s) => ({
+          setComponents: s.setComponents.filter(
+            (c) => !sameId(c.id, componentId)
+          ),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menghapus komponen set.'),
+          'warning'
+        );
+      }
+    })();
   },
 
   // ==========================================
@@ -465,64 +706,246 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   // ==========================================
 
   addBmhpItem: (input) => {
-    const now = new Date().toISOString();
-    const newItem: BmhpItem = {
-      id: uid('bmhp'),
-      code: input.code.trim().toUpperCase(),
-      name: input.name.trim(),
-      category: input.category.trim(),
-      unitMeasure: input.unitMeasure.trim() || 'Pcs',
-      currentStock: Math.max(0, input.currentStock),
-      minStock: Math.max(0, input.minStock),
-      currentUnitId: input.currentUnitId,
-      sterileExpiredAt: input.sterileExpiredAt || null,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    set((s) => ({ bmhpItems: [newItem, ...s.bmhpItems] }));
-    get().showToast(`Item BMHP ${newItem.code} berhasil ditambahkan.`);
+    void (async () => {
+      try {
+        const resolvedUnitId = resolveUnitNumericId(
+          input.currentUnitId,
+          get().units
+        );
+        if (resolvedUnitId === null) {
+          get().showToast(
+            'Data master unit belum dimuat. Klik Sinkronkan lalu coba lagi.',
+            'warning'
+          );
+          return;
+        }
+
+        const res = await cssdApi.createBmhp({
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category.trim(),
+          unitMeasure: input.unitMeasure.trim() || 'Pcs',
+          currentStock: Math.max(0, input.currentStock),
+          minStock: Math.max(0, input.minStock),
+          currentUnitId: resolvedUnitId,
+          sterileExpiredAt: input.sterileExpiredAt || null,
+        });
+        set((s) => ({ bmhpItems: [normalizeBmhp(res.data), ...s.bmhpItems] }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menambahkan item BMHP.'),
+          'error'
+        );
+      }
+    })();
   },
 
   updateBmhpItem: (bmhpId, input) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      bmhpItems: s.bmhpItems.map((b) =>
-        b.id === bmhpId
-          ? {
-              ...b,
-              code: input.code.trim().toUpperCase(),
-              name: input.name.trim(),
-              category: input.category.trim(),
-              unitMeasure: input.unitMeasure.trim() || 'Pcs',
-              currentStock: Math.max(0, input.currentStock),
-              minStock: Math.max(0, input.minStock),
-              sterileExpiredAt: input.sterileExpiredAt || null,
-              updatedAt: now,
-            }
-          : b
-      ),
-    }));
-    get().showToast('Data item BMHP berhasil diperbarui.');
+    void (async () => {
+      try {
+        const res = await cssdApi.updateBmhp(normalizeId(bmhpId), {
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          category: input.category.trim(),
+          unitMeasure: input.unitMeasure.trim() || 'Pcs',
+          currentStock: Math.max(0, input.currentStock),
+          minStock: Math.max(0, input.minStock),
+          sterileExpiredAt: input.sterileExpiredAt || null,
+        });
+        const updated = normalizeBmhp(res.data);
+        set((s) => ({
+          bmhpItems: s.bmhpItems.map((b) => (sameId(b.id, bmhpId) ? updated : b)),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui item BMHP.'),
+          'error'
+        );
+      }
+    })();
   },
 
   deleteBmhpItem: (bmhpId) => {
-    set((s) => ({
-      bmhpItems: s.bmhpItems.filter((b) => b.id !== bmhpId),
-    }));
-    get().showToast('Item BMHP berhasil dihapus.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteBmhp(normalizeId(bmhpId));
+        set((s) => ({
+          bmhpItems: s.bmhpItems.filter((b) => !sameId(b.id, bmhpId)),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menghapus item BMHP.'),
+          'warning'
+        );
+      }
+    })();
   },
 
   updateBmhpStock: (bmhpId, newStock) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      bmhpItems: s.bmhpItems.map((b) =>
-        b.id === bmhpId
-          ? { ...b, currentStock: Math.max(0, newStock), updatedAt: now }
-          : b
-      ),
-    }));
-    get().showToast('Stok BMHP diperbarui.');
+    void (async () => {
+      try {
+        const res = await cssdApi.adjustBmhpStock(
+          normalizeId(bmhpId),
+          Math.max(0, newStock)
+        );
+        const updated = normalizeBmhp(res.data);
+        set((s) => ({
+          bmhpItems: s.bmhpItems.map((b) => (sameId(b.id, bmhpId) ? updated : b)),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui stok BMHP.'),
+          'error'
+        );
+      }
+    })();
+  },
+
+  // ==========================================
+  // MASTER DATA CRUD (ALAT SATUAN PER MERK)
+  // ==========================================
+
+  addSingleInstrument: (input) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.createSingleInstrument({
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          brand: input.brand.trim(),
+          category: input.category.trim() || 'Umum',
+          unitMeasure: input.unitMeasure.trim() || 'Pcs',
+          sterileStock: Math.max(0, input.sterileStock),
+          minStock: Math.max(0, input.minStock),
+          sterileExpiredAt: input.sterileExpiredAt || null,
+          notes: input.notes?.trim() || null,
+        });
+        set((s) => ({
+          singleInstruments: [
+            normalizeSingleInstrument(res.data),
+            ...s.singleInstruments,
+          ],
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menambahkan alat satuan.'),
+          'error'
+        );
+      }
+    })();
+  },
+
+  updateSingleInstrument: (id, input) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.updateSingleInstrument(normalizeId(id), {
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          brand: input.brand.trim(),
+          category: input.category.trim() || 'Umum',
+          unitMeasure: input.unitMeasure.trim() || 'Pcs',
+          sterileStock: Math.max(0, input.sterileStock),
+          ...(input.inUseStock !== undefined
+            ? { inUseStock: Math.max(0, input.inUseStock) }
+            : {}),
+          ...(input.dirtyStock !== undefined
+            ? { dirtyStock: Math.max(0, input.dirtyStock) }
+            : {}),
+          ...(input.processingStock !== undefined
+            ? { processingStock: Math.max(0, input.processingStock) }
+            : {}),
+          minStock: Math.max(0, input.minStock),
+          sterileExpiredAt: input.sterileExpiredAt || null,
+          notes: input.notes?.trim() || null,
+        });
+        const updated = normalizeSingleInstrument(res.data);
+        set((s) => ({
+          singleInstruments: s.singleInstruments.map((item) =>
+            sameId(item.id, id) ? updated : item
+          ),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui alat satuan.'),
+          'error'
+        );
+      }
+    })();
+  },
+
+  deleteSingleInstrument: (id) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteSingleInstrument(normalizeId(id));
+        set((s) => ({
+          singleInstruments: s.singleInstruments.filter(
+            (item) => !sameId(item.id, id)
+          ),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menghapus alat satuan.'),
+          'warning'
+        );
+      }
+    })();
+  },
+
+  updateSingleInstrumentStock: (id, sterileStock) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.adjustSingleInstrumentStock(
+          normalizeId(id),
+          Math.max(0, sterileStock)
+        );
+        const updated = normalizeSingleInstrument(res.data);
+        set((s) => ({
+          singleInstruments: s.singleInstruments.map((item) =>
+            sameId(item.id, id) ? updated : item
+          ),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui stok alat satuan.'),
+          'error'
+        );
+      }
+    })();
+  },
+
+  processSingleInstrumentStage: (id, action, qty, sterileExpiredAt) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.processSingleInstrumentStage(
+          normalizeId(id),
+          {
+            action,
+            qty: Math.max(1, qty),
+            sterileExpiredAt:
+              sterileExpiredAt !== undefined ? sterileExpiredAt : undefined,
+          }
+        );
+        const updated = normalizeSingleInstrument(res.data);
+        set((s) => ({
+          singleInstruments: s.singleInstruments.map((item) =>
+            sameId(item.id, id) ? updated : item
+          ),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memproses tahap sterilisasi alat satuan.'),
+          'error'
+        );
+      }
+    })();
   },
 
   // ==========================================
@@ -530,244 +953,352 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   // ==========================================
 
   addUser: (input) => {
-    const now = new Date().toISOString();
-    const newUser: User = {
-      id: uid('usr'),
-      username: input.username.trim().toLowerCase(),
-      fullName: input.fullName.trim(),
-      role: input.role,
-      unitId: input.role === 'ADMIN' ? null : input.unitId,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    set((s) => ({ users: [...s.users, newUser] }));
-    get().showToast(`Akun ${newUser.username} (${newUser.role}) berhasil ditambahkan.`);
+    void (async () => {
+      try {
+        const resolvedUnitId =
+          input.role === 'ADMIN'
+            ? null
+            : resolveUnitNumericId(input.unitId, get().units);
+
+        if (input.role === 'UNIT' && resolvedUnitId === null) {
+          get().showToast(
+            'Pilih unit penempatan yang valid untuk akun UNIT.',
+            'warning'
+          );
+          return;
+        }
+
+        const res = await cssdApi.createUser({
+          username: input.username.trim().toLowerCase(),
+          fullName: input.fullName.trim(),
+          role: input.role,
+          unitId: resolvedUnitId !== null ? String(resolvedUnitId) : null,
+        });
+        set((s) => ({ users: [...s.users, normalizeUser(res.data)] }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal menambahkan akun.'), 'error');
+      }
+    })();
   },
 
   updateUser: (userId, input) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      users: s.users.map((u) =>
-        u.id === userId
-          ? {
-              ...u,
-              username: input.username.trim().toLowerCase(),
-              fullName: input.fullName.trim(),
-              role: input.role,
-              unitId: input.role === 'ADMIN' ? null : input.unitId,
-              updatedAt: now,
-            }
-          : u
-      ),
-    }));
-    get().showToast('Data user berhasil diperbarui.');
+    void (async () => {
+      try {
+        const resolvedUnitId =
+          input.role === 'ADMIN'
+            ? null
+            : resolveUnitNumericId(input.unitId, get().units);
+
+        if (input.role === 'UNIT' && resolvedUnitId === null) {
+          get().showToast(
+            'Pilih unit penempatan yang valid untuk akun UNIT.',
+            'warning'
+          );
+          return;
+        }
+
+        const res = await cssdApi.updateUser(normalizeId(userId), {
+          username: input.username.trim().toLowerCase(),
+          fullName: input.fullName.trim(),
+          role: input.role,
+          unitId: resolvedUnitId,
+        });
+        const updated = normalizeUser(res.data);
+        set((s) => ({
+          users: s.users.map((u) => (sameId(u.id, userId) ? updated : u)),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal memperbarui akun.'), 'error');
+      }
+    })();
   },
 
   deleteUser: (userId) => {
-    if (userId === get().currentUserId) {
-      get().showToast('Akun yang sedang aktif digunakan tidak dapat dihapus.', 'warning');
+    if (sameId(userId, get().currentUserId)) {
+      get().showToast(
+        'Akun yang sedang aktif digunakan tidak dapat dihapus.',
+        'warning'
+      );
       return;
     }
-    set((s) => ({
-      users: s.users.filter((u) => u.id !== userId),
-    }));
-    get().showToast('Akun user berhasil dihapus.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.deleteUser(normalizeId(userId));
+        set((s) => ({
+          users: s.users.filter((u) => !sameId(u.id, userId)),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(getErrorMessage(err, 'Gagal menghapus akun.'), 'warning');
+      }
+    })();
   },
 
   toggleUserActive: (userId) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      users: s.users.map((u) =>
-        u.id === userId ? { ...u, isActive: !u.isActive, updatedAt: now } : u
-      ),
-    }));
-    get().showToast('Status aktif akun diperbarui.', 'info');
+    void (async () => {
+      try {
+        const res = await cssdApi.toggleUserActive(normalizeId(userId));
+        const updated = normalizeUser(res.data);
+        set((s) => ({
+          users: s.users.map((u) => (sameId(u.id, userId) ? updated : u)),
+        }));
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui status aktif akun.'),
+          'error'
+        );
+      }
+    })();
   },
 
   // ==========================================
-  // BULK IMPORT
+  // BULK IMPORT (KOMPATIBILITAS STORE)
   // ==========================================
 
   importUnits: (rows) => {
-    const now = new Date().toISOString();
     const existingCodes = new Set(get().units.map((u) => u.code.toUpperCase()));
-    const toAdd: Unit[] = [];
-
-    for (const r of rows) {
+    const validRows = rows.filter((r) => {
       const code = r.code.trim().toUpperCase();
-      if (!code || existingCodes.has(code)) continue;
+      if (!code || existingCodes.has(code)) return false;
       existingCodes.add(code);
-      toAdd.push({
-        id: uid('unit'),
-        code,
-        name: r.name.trim(),
-        category: r.category,
-        isActive: r.isActive,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+      return true;
+    });
 
-    if (toAdd.length > 0) {
-      set((s) => ({ units: [...s.units, ...toAdd] }));
-    }
-    get().showToast(`Import selesai: ${toAdd.length} unit baru berhasil masuk.`);
-    return toAdd.length;
+    void (async () => {
+      let added = 0;
+      for (const r of validRows) {
+        try {
+          await cssdApi.createUnit({
+            code: r.code.trim().toUpperCase(),
+            name: r.name.trim(),
+            category: r.category,
+          });
+          added++;
+        } catch {
+          // Lewati baris duplikat/gagal
+        }
+      }
+      await get().refreshFromServer();
+      get().showToast(`Import selesai: ${added} unit baru tersimpan ke server.`);
+    })();
+
+    return validRows.length;
   },
 
   importInstrumentSetsWithComponents: (rows) => {
-    const now = new Date().toISOString();
     const { units, instrumentSets } = get();
     const unitByCode = new Map(units.map((u) => [u.code.toUpperCase(), u.id]));
-    const setByCode = new Map(instrumentSets.map((s) => [s.code.toUpperCase(), s.id]));
+    const existingSetByCode = new Map(
+      instrumentSets.map((s) => [s.code.toUpperCase(), s.id])
+    );
+    const defaultCssdUnitId = findCssdUnitId(units);
 
-    const newSets: InstrumentSet[] = [];
-    const newComponents: SetComponent[] = [];
+    const groupedNewSets = new Map<
+      string,
+      {
+        row: InstrumentSetComponentImportExportRow;
+        components: {
+          itemCode: string;
+          itemName: string;
+          expectedQty: number;
+          unitMeasure: string;
+        }[];
+      }
+    >();
+    const appendToExisting: {
+      setId: string;
+      component: {
+        itemCode: string;
+        itemName: string;
+        expectedQty: number;
+        unitMeasure: string;
+      };
+    }[] = [];
 
     for (const r of rows) {
       const setCode = r.setCode.trim().toUpperCase();
-      let setId = setByCode.get(setCode);
-
-      if (!setId) {
-        setId = uid('set');
-        setByCode.set(setCode, setId);
-        const unitId =
-          unitByCode.get(r.currentUnitCode.trim().toUpperCase()) ?? 'unit-cssd';
-        newSets.push({
-          id: setId,
-          code: setCode,
-          name: r.setName.trim(),
-          category: r.setCategory.trim(),
-          status: r.status,
-          currentUnitId: unitId,
-          ownershipType: 'CSSD',
-          ownerUnitId: null,
-          sterileExpiredAt: r.sterileExpiredAt?.trim() || null,
-          notes: 'Imported massal',
-          isActive: true,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-
-      newComponents.push({
-        id: uid('cmp'),
-        instrumentSetId: setId,
+      const comp = {
         itemCode: r.componentItemCode.trim().toUpperCase(),
         itemName: r.componentItemName.trim(),
         expectedQty: Math.max(1, Number(r.expectedQty) || 1),
         unitMeasure: r.unitMeasure.trim() || 'Pcs',
-        notes: null,
-        createdAt: now,
-        updatedAt: now,
-      });
+      };
+
+      const existingId = existingSetByCode.get(setCode);
+      if (existingId) {
+        appendToExisting.push({ setId: existingId, component: comp });
+      } else {
+        const entry = groupedNewSets.get(setCode);
+        if (entry) {
+          entry.components.push(comp);
+        } else {
+          groupedNewSets.set(setCode, { row: r, components: [comp] });
+        }
+      }
     }
 
-    set((s) => ({
-      instrumentSets: [...newSets, ...s.instrumentSets],
-      setComponents: [...s.setComponents, ...newComponents],
-    }));
+    void (async () => {
+      let setsAdded = 0;
+      let componentsAdded = 0;
 
-    get().showToast(
-      `Import selesai: ${newSets.length} set baru & ${newComponents.length} komponen ditambahkan.`
-    );
-    return { setsAdded: newSets.length, componentsAdded: newComponents.length };
+      for (const [setCode, entry] of groupedNewSets.entries()) {
+        try {
+          const matchedUnitId =
+            unitByCode.get(entry.row.currentUnitCode.trim().toUpperCase()) ??
+            defaultCssdUnitId;
+          const numericUnitId = toOptionalNumericId(matchedUnitId);
+          if (numericUnitId === null) continue;
+
+          await cssdApi.createInstrumentSet({
+            code: setCode,
+            name: entry.row.setName.trim(),
+            category: entry.row.setCategory.trim(),
+            status: entry.row.status,
+            currentUnitId: numericUnitId,
+            ownershipType: 'CSSD',
+            ownerUnitId: null,
+            sterileExpiredAt: entry.row.sterileExpiredAt?.trim() || null,
+            notes: 'Imported massal',
+            components: entry.components,
+          });
+          setsAdded++;
+          componentsAdded += entry.components.length;
+        } catch {
+          // Lewati baris bermasalah
+        }
+      }
+
+      for (const item of appendToExisting) {
+        try {
+          await cssdApi.createSetComponent(item.setId, item.component);
+          componentsAdded++;
+        } catch {
+          // Lewati baris bermasalah
+        }
+      }
+
+      await get().refreshFromServer();
+      get().showToast(
+        `Import selesai: ${setsAdded} set baru & ${componentsAdded} komponen tersimpan.`
+      );
+    })();
+
+    return { setsAdded: groupedNewSets.size, componentsAdded: rows.length };
   },
 
   importBmhpItems: (rows) => {
-    const now = new Date().toISOString();
     const { units, bmhpItems } = get();
     const unitByCode = new Map(units.map((u) => [u.code.toUpperCase(), u.id]));
     const existingCodes = new Set(bmhpItems.map((b) => b.code.toUpperCase()));
-    const toAdd: BmhpItem[] = [];
+    const defaultCssdUnitId = findCssdUnitId(units);
 
-    for (const r of rows) {
+    const validRows = rows.filter((r) => {
       const code = r.code.trim().toUpperCase();
-      if (!code || existingCodes.has(code)) continue;
+      if (!code || existingCodes.has(code)) return false;
       existingCodes.add(code);
-      toAdd.push({
-        id: uid('bmhp'),
-        code,
-        name: r.name.trim(),
-        category: r.category.trim(),
-        unitMeasure: r.unitMeasure.trim() || 'Pcs',
-        currentStock: Math.max(0, Number(r.currentStock) || 0),
-        minStock: Math.max(0, Number(r.minStock) || 0),
-        currentUnitId:
-          unitByCode.get(r.currentUnitCode.trim().toUpperCase()) ?? 'unit-cssd',
-        sterileExpiredAt: r.sterileExpiredAt?.trim() || null,
-        isActive: r.isActive,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+      return true;
+    });
 
-    if (toAdd.length > 0) {
-      set((s) => ({ bmhpItems: [...toAdd, ...s.bmhpItems] }));
-    }
-    get().showToast(`Import selesai: ${toAdd.length} item BMHP baru ditambahkan.`);
-    return toAdd.length;
+    void (async () => {
+      let added = 0;
+      for (const r of validRows) {
+        try {
+          const matchedUnitId =
+            unitByCode.get(r.currentUnitCode.trim().toUpperCase()) ??
+            defaultCssdUnitId;
+          const numericUnitId = toOptionalNumericId(matchedUnitId);
+          if (numericUnitId === null) continue;
+
+          await cssdApi.createBmhp({
+            code: r.code.trim().toUpperCase(),
+            name: r.name.trim(),
+            category: r.category.trim(),
+            unitMeasure: r.unitMeasure.trim() || 'Pcs',
+            currentStock: Math.max(0, Number(r.currentStock) || 0),
+            minStock: Math.max(0, Number(r.minStock) || 0),
+            currentUnitId: numericUnitId,
+            sterileExpiredAt: r.sterileExpiredAt?.trim() || null,
+          });
+          added++;
+        } catch {
+          // Lewati baris bermasalah
+        }
+      }
+      await get().refreshFromServer();
+      get().showToast(`Import selesai: ${added} item BMHP baru tersimpan.`);
+    })();
+
+    return validRows.length;
   },
 
   importUsers: (rows) => {
-    const now = new Date().toISOString();
     const { units, users } = get();
     const unitByCode = new Map(units.map((u) => [u.code.toUpperCase(), u.id]));
     const existingUsernames = new Set(users.map((u) => u.username.toLowerCase()));
-    const toAdd: User[] = [];
 
-    for (const r of rows) {
+    const validRows = rows.filter((r) => {
       const username = r.username.trim().toLowerCase();
-      if (!username || existingUsernames.has(username)) continue;
+      if (!username || existingUsernames.has(username)) return false;
       existingUsernames.add(username);
-      const unitId =
-        r.role === 'ADMIN'
-          ? null
-          : unitByCode.get(r.unitCode.trim().toUpperCase()) ?? null;
+      return true;
+    });
 
-      toAdd.push({
-        id: uid('usr'),
-        username,
-        fullName: r.fullName.trim(),
-        role: r.role,
-        unitId,
-        isActive: r.isActive,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    void (async () => {
+      let added = 0;
+      for (const r of validRows) {
+        try {
+          const unitId =
+            r.role === 'ADMIN'
+              ? null
+              : unitByCode.get(r.unitCode.trim().toUpperCase()) ?? null;
+          await cssdApi.createUser({
+            username: r.username.trim().toLowerCase(),
+            fullName: r.fullName.trim(),
+            role: r.role,
+            unitId,
+          });
+          added++;
+        } catch {
+          // Lewati baris bermasalah
+        }
+      }
+      await get().refreshFromServer();
+      get().showToast(`Import selesai: ${added} user baru tersimpan.`);
+    })();
 
-    if (toAdd.length > 0) {
-      set((s) => ({ users: [...s.users, ...toAdd] }));
-    }
-    get().showToast(`Import selesai: ${toAdd.length} user baru ditambahkan.`);
-    return toAdd.length;
+    return validRows.length;
   },
 
   // ==========================================
-  // OPERASIONAL CSSD
+  // OPERASIONAL CSSD (PROSES & STERILISASI)
   // ==========================================
 
   updateSetStatus: (setId, status, sterileExpiredAt, notes) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      instrumentSets: s.instrumentSets.map((item) =>
-        item.id === setId
-          ? {
-              ...item,
-              status,
-              sterileExpiredAt:
-                sterileExpiredAt !== undefined
-                  ? sterileExpiredAt
-                  : item.sterileExpiredAt,
-              notes: notes !== undefined ? notes : item.notes,
-              updatedAt: now,
-            }
-          : item
-      ),
-    }));
-    get().showToast(`Status set diperbarui menjadi ${status}.`);
+    void (async () => {
+      try {
+        const res = await cssdApi.updateSetStatus(normalizeId(setId), {
+          status,
+          sterileExpiredAt:
+            sterileExpiredAt !== undefined ? sterileExpiredAt : undefined,
+          notes: notes !== undefined ? notes : undefined,
+        });
+        const updated = normalizeSet(res.data);
+        set((s) => ({
+          instrumentSets: s.instrumentSets.map((item) =>
+            sameId(item.id, setId) ? updated : item
+          ),
+        }));
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memperbarui status set instrumen.'),
+          'error'
+        );
+      }
+    })();
   },
 
   // ==========================================
@@ -775,625 +1306,255 @@ export const useCssdStore = create<CssdStore>((set, get) => ({
   // ==========================================
 
   requestHandoverToCssd: (payload) => {
-    const now = new Date().toISOString();
-    const trxId = uid('trx');
-    const trxNo = buildTransactionNo(
-      get().handoverTransactions.length,
-      'HANDOVER_TO_CSSD'
-    );
+    void (async () => {
+      try {
+        const units = get().units;
+        const cssdUnitId = toOptionalNumericId(findCssdUnitId(units));
+        const fromUnitId = toOptionalNumericId(payload.fromUnitId);
 
-    // Cek apakah set yang diserahkan kotor sebelumnya memiliki selisih tertahan di unit
-    // dari transaksi distribusi steril terakhir ke unit tersebut
-    const { handoverTransactions, handoverTransactionItems } = get();
-    const lastPickupForSet = handoverTransactions.find(
-      (t) =>
-        t.transactionType === 'PICKUP_FROM_CSSD' &&
-        t.toUnitId === payload.fromUnitId &&
-        t.targetSetId === payload.targetSetId
-    );
-    const heldAtUnitByComponentId = new Map<string, number>();
-    if (lastPickupForSet) {
-      for (const prevItem of handoverTransactionItems) {
-        if (
-          prevItem.transactionId === lastPickupForSet.id &&
-          prevItem.setComponentId &&
-          prevItem.discrepancyQty > 0
-        ) {
-          heldAtUnitByComponentId.set(
-            prevItem.setComponentId,
-            prevItem.discrepancyQty
+        if (cssdUnitId === null || fromUnitId === null) {
+          get().showToast(
+            'Data unit CSSD/Unit asal belum tersedia. Klik Sinkronkan lalu coba lagi.',
+            'warning'
           );
+          return;
         }
-      }
-    }
 
-    const trxItems: HandoverTransactionItem[] = payload.items.map((item) => {
-      const heldAtUnit = item.setComponentId
-        ? heldAtUnitByComponentId.get(item.setComponentId) ?? 0
-        : 0;
-      const effectiveSubmitted = Math.min(
-        item.expectedQty,
-        item.submittedQty + heldAtUnit
-      );
-      const discrepancyQty = item.expectedQty - effectiveSubmitted;
-
-      const noteParts: string[] = [];
-      if (item.notes?.trim()) noteParts.push(item.notes.trim());
-      if (heldAtUnit > 0) {
-        noteParts.push(
-          `Rekonsiliasi: ${item.submittedQty} diserahkan langsung + ${heldAtUnit} sudah ada di unit`
+        const res = await cssdApi.createHandover({
+          transactionType: 'HANDOVER_TO_CSSD',
+          formCategory: payload.formCategory,
+          sterilizationMethod: payload.sterilizationMethod,
+          packagingType: payload.packagingType ?? null,
+          targetSetId: toOptionalNumericId(payload.targetSetId),
+          fromUnitId,
+          toUnitId: cssdUnitId,
+          handedOverBy: payload.handedOverBy.trim(),
+          receivedBy: 'Menunggu Verifikasi CSSD',
+          referenceDocNo: payload.referenceDocNo?.trim() || null,
+          notes: payload.notes?.trim() || null,
+          items: payload.items.map((item) => ({
+            itemType: item.itemType,
+            instrumentSetId: toOptionalNumericId(item.instrumentSetId),
+            setComponentId: toOptionalNumericId(item.setComponentId),
+            bmhpItemId: toOptionalNumericId(item.bmhpItemId),
+            singleInstrumentId: toOptionalNumericId(item.singleInstrumentId),
+            itemNameSnapshot: item.itemNameSnapshot,
+            expectedQty: item.expectedQty,
+            submittedQty: item.submittedQty,
+            isChecked: item.isChecked,
+            itemCondition: item.itemCondition,
+            notes: item.notes?.trim() || null,
+          })),
+        });
+        await get().refreshFromServer();
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal mengajukan penyerahan alat kotor.'),
+          'error'
         );
       }
-
-      return {
-        id: uid('trxi'),
-        transactionId: trxId,
-        itemType: item.itemType,
-        instrumentSetId: item.instrumentSetId,
-        setComponentId: item.setComponentId,
-        bmhpItemId: item.bmhpItemId,
-        itemNameSnapshot: item.itemNameSnapshot,
-        expectedQty: item.expectedQty,
-        submittedQty: effectiveSubmitted,
-        discrepancyQty,
-        isChecked: item.isChecked,
-        itemCondition: discrepancyQty > 0 ? 'MISSING' : item.itemCondition,
-        notes: noteParts.length > 0 ? noteParts.join(' | ') : null,
-        createdAt: now,
-      };
-    });
-
-    const mergedNotes: string[] = [];
-    if (payload.notes?.trim()) mergedNotes.push(payload.notes.trim());
-    if (heldAtUnitByComponentId.size > 0) {
-      mergedNotes.push(
-        'Termasuk rekonsiliasi sisa item yang sebelumnya berada di unit.'
-      );
-    }
-
-    const newTrx: HandoverTransaction = {
-      id: trxId,
-      transactionNo: trxNo,
-      transactionType: 'HANDOVER_TO_CSSD',
-      formCategory: payload.formCategory,
-      sterilizationMethod: payload.sterilizationMethod,
-      packagingType: payload.packagingType ?? null,
-      targetSetId: payload.targetSetId,
-      fromUnitId: payload.fromUnitId,
-      toUnitId: 'unit-cssd',
-      handedOverBy: payload.handedOverBy.trim(),
-      receivedBy: 'Menunggu Verifikasi CSSD',
-      transactionAt: now,
-      referenceDocNo: payload.referenceDocNo?.trim() || null,
-      notes: mergedNotes.length > 0 ? mergedNotes.join(' ') : null,
-      hasDiscrepancy: trxItems.some((i) => i.discrepancyQty !== 0),
-      status: 'PENDING_CSSD_APPROVAL',
-      cssdApprovedBy: null,
-      cssdApprovedAt: null,
-      unitApprovedBy: payload.handedOverBy.trim(),
-      unitApprovedAt: now,
-      pendingFollowUpBy: null,
-      pendingFollowUpAt: null,
-      createdByUserId: get().currentUserId,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    set((s) => ({
-      handoverTransactions: [newTrx, ...s.handoverTransactions],
-      handoverTransactionItems: [...trxItems, ...s.handoverTransactionItems],
-    }));
-
-    get().showToast(
-      `Pengajuan penyerahan alat kotor ${trxNo} dikirim. Menunggu verifikasi & approve CSSD.`,
-      'info'
-    );
-    return newTrx;
+    })();
   },
 
   approveDirtyHandoverByCssd: (payload) => {
-    const trx = get().handoverTransactions.find(
-      (t) => t.id === payload.transactionId
-    );
-    if (!trx || trx.status !== 'PENDING_CSSD_APPROVAL') return;
-
-    const now = new Date().toISOString();
-    const updateMap = new Map(payload.verifiedItems.map((v) => [v.itemId, v]));
-
-    let totalShortage = 0;
-    let hasDiscrepancy = false;
-
-    const updatedAllItems = get().handoverTransactionItems.map((item) => {
-      if (item.transactionId !== trx.id) return item;
-      const upd = updateMap.get(item.id);
-      const submittedQty = upd ? Math.max(0, upd.submittedQty) : item.submittedQty;
-      const discrepancyQty = item.expectedQty - submittedQty;
-      const condition: ItemCondition =
-        discrepancyQty > 0
-          ? 'MISSING'
-          : upd?.itemCondition ?? item.itemCondition;
-
-      if (discrepancyQty !== 0 || condition !== 'GOOD') {
-        hasDiscrepancy = true;
+    void (async () => {
+      try {
+        const res = await cssdApi.cssdApprove(normalizeId(payload.transactionId), {
+          cssdShift: payload.cssdShift ?? 'PAGI',
+          notes: payload.notes?.trim() || null,
+          items: payload.verifiedItems.map((v) => ({
+            id: Number(v.itemId),
+            submittedQty: Math.max(0, v.submittedQty),
+            isChecked: v.isChecked,
+            itemCondition: v.itemCondition,
+            notes: v.notes?.trim() || null,
+          })),
+        });
+        await get().refreshFromServer();
+        get().showToast(
+          res.message,
+          res.transaction.hasDiscrepancy ? 'warning' : 'success'
+        );
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal memverifikasi penerimaan alat kotor.'),
+          'error'
+        );
       }
-      if (discrepancyQty > 0) {
-        totalShortage += discrepancyQty;
-      }
-
-      return {
-        ...item,
-        submittedQty,
-        discrepancyQty,
-        isChecked: upd ? upd.isChecked : true,
-        itemCondition: condition,
-        notes: upd?.notes !== undefined ? upd.notes.trim() || null : item.notes,
-      };
-    });
-
-    const nextTrxStatus = hasDiscrepancy
-      ? 'COMPLETED_WITH_DISCREPANCY'
-      : 'COMPLETED';
-
-    const targetSetId =
-      trx.targetSetId ??
-      updatedAllItems.find(
-        (i) => i.transactionId === trx.id && i.instrumentSetId
-      )?.instrumentSetId ??
-      null;
-
-    set((s) => ({
-      handoverTransactionItems: updatedAllItems,
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === trx.id
-          ? {
-              ...t,
-              receivedBy: payload.verifiedBy.trim(),
-              cssdShift: payload.cssdShift ?? t.cssdShift,
-              referenceDocNo:
-                payload.referenceDocNo?.trim() || t.referenceDocNo,
-              notes: payload.notes?.trim() || t.notes,
-              hasDiscrepancy,
-              status: nextTrxStatus,
-              cssdApprovedBy: payload.verifiedBy.trim(),
-              cssdApprovedAt: now,
-              updatedAt: now,
-            }
-          : t
-      ),
-      instrumentSets: s.instrumentSets.map((instSet) => {
-        if (!targetSetId || instSet.id !== targetSetId) return instSet;
-        return {
-          ...instSet,
-          currentUnitId: 'unit-cssd',
-          status: hasDiscrepancy ? 'INCOMPLETE' : 'DIRTY',
-          notes: hasDiscrepancy
-            ? `Selisih ${totalShortage} item saat verifikasi CSSD (${trx.transactionNo})`
-            : `Diterima lengkap di CSSD (${trx.transactionNo}), siap dekontaminasi.`,
-          updatedAt: now,
-        };
-      }),
-    }));
-
-    if (hasDiscrepancy) {
-      get().showToast(
-        `Verifikasi ${trx.transactionNo} selesai dengan SELISIH (${totalShortage} item kurang/bermasalah). Status set menjadi INCOMPLETE.`,
-        'warning'
-      );
-    } else {
-      get().showToast(
-        `Verifikasi ${trx.transactionNo} LENGKAP. Set diterima di CSSD (status DIRTY).`,
-        'success'
-      );
-    }
+    })();
   },
 
   // ==========================================
-  // ALUR 2: PENGAMBILAN ALAT STERIL (CSSD -> UNIT, MULTI-SET & SEBAGIAN TERTAHAN DI UNIT)
+  // ALUR 2: PENGAMBILAN ALAT STERIL (CSSD -> UNIT)
   // ==========================================
 
   requestSterilePickupFromCssd: (payload) => {
-    const now = new Date().toISOString();
-    const trxId = uid('trx');
-    const trxNo = buildTransactionNo(
-      get().handoverTransactions.length,
-      'PICKUP_FROM_CSSD'
-    );
+    void (async () => {
+      try {
+        const units = get().units;
+        const cssdUnitId = toOptionalNumericId(findCssdUnitId(units));
+        const toUnitId = toOptionalNumericId(payload.toUnitId);
 
-    const trxItems: HandoverTransactionItem[] = payload.items.map((item) => {
-      const discrepancyQty = item.expectedQty - item.submittedQty;
-      return {
-        id: uid('trxi'),
-        transactionId: trxId,
-        itemType: item.itemType,
-        instrumentSetId: item.instrumentSetId,
-        setComponentId: item.setComponentId,
-        bmhpItemId: item.bmhpItemId,
-        itemNameSnapshot: item.itemNameSnapshot,
-        expectedQty: item.expectedQty,
-        submittedQty: item.submittedQty,
-        discrepancyQty,
-        isChecked: item.isChecked ?? false,
-        itemCondition: item.itemCondition ?? 'GOOD',
-        notes: item.notes?.trim() || null,
-        createdAt: now,
-      };
-    });
+        if (cssdUnitId === null || toUnitId === null) {
+          get().showToast(
+            'Data unit CSSD/Unit tujuan belum tersedia. Klik Sinkronkan lalu coba lagi.',
+            'warning'
+          );
+          return;
+        }
 
-    const newTrx: HandoverTransaction = {
-      id: trxId,
-      transactionNo: trxNo,
-      transactionType: 'PICKUP_FROM_CSSD',
-      formCategory: payload.formCategory,
-      sterilizationMethod: payload.sterilizationMethod,
-      packagingType: payload.packagingType ?? null,
-      targetSetId: payload.targetSetId,
-      fromUnitId: 'unit-cssd',
-      toUnitId: payload.toUnitId,
-      handedOverBy: 'Menunggu Distribusi CSSD',
-      receivedBy: payload.requestedBy.trim(),
-      transactionAt: now,
-      referenceDocNo: payload.referenceDocNo?.trim() || null,
-      notes: payload.notes?.trim() || null,
-      hasDiscrepancy: trxItems.some((i) => i.discrepancyQty !== 0),
-      status: 'PENDING_CSSD_APPROVAL',
-      cssdApprovedBy: null,
-      cssdApprovedAt: null,
-      unitApprovedBy: null,
-      unitApprovedAt: null,
-      pendingFollowUpBy: null,
-      pendingFollowUpAt: null,
-      createdByUserId: get().currentUserId,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    set((s) => ({
-      handoverTransactions: [newTrx, ...s.handoverTransactions],
-      handoverTransactionItems: [...trxItems, ...s.handoverTransactionItems],
-    }));
-
-    get().showToast(
-      `Permintaan alat steril ${trxNo} dikirim ke CSSD. Menunggu verifikasi & distribusi.`,
-      'info'
-    );
-    return newTrx;
+        const res = await cssdApi.createHandover({
+          transactionType: 'PICKUP_FROM_CSSD',
+          formCategory: payload.formCategory,
+          sterilizationMethod: payload.sterilizationMethod,
+          packagingType: payload.packagingType ?? null,
+          targetSetId: toOptionalNumericId(payload.targetSetId),
+          fromUnitId: cssdUnitId,
+          toUnitId,
+          handedOverBy: 'Menunggu Distribusi CSSD',
+          receivedBy: payload.requestedBy.trim(),
+          referenceDocNo: payload.referenceDocNo?.trim() || null,
+          notes: payload.notes?.trim() || null,
+          items: payload.items.map((item) => ({
+            itemType: item.itemType,
+            instrumentSetId: toOptionalNumericId(item.instrumentSetId),
+            setComponentId: toOptionalNumericId(item.setComponentId),
+            bmhpItemId: toOptionalNumericId(item.bmhpItemId),
+            singleInstrumentId: toOptionalNumericId(item.singleInstrumentId),
+            itemNameSnapshot: item.itemNameSnapshot,
+            expectedQty: item.expectedQty,
+            submittedQty: item.submittedQty,
+            isChecked: item.isChecked ?? false,
+            itemCondition: item.itemCondition ?? 'GOOD',
+            notes: item.notes?.trim() || null,
+          })),
+        });
+        await get().refreshFromServer();
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal mengirim permintaan alat steril.'),
+          'error'
+        );
+      }
+    })();
   },
 
   approveAndDistributeByCssd: (payload) => {
-    const trx = get().handoverTransactions.find(
-      (t) => t.id === payload.transactionId
-    );
-    if (!trx || trx.status !== 'PENDING_CSSD_APPROVAL') return;
-
-    const now = new Date().toISOString();
-    const updateMap = new Map(
-      (payload.verifiedItems ?? []).map((v) => [v.itemId, v])
-    );
-
-    const updatedAllItems = get().handoverTransactionItems.map((item) => {
-      if (item.transactionId !== trx.id) return item;
-      const upd = updateMap.get(item.id);
-      const submittedQty = upd ? Math.max(0, upd.submittedQty) : item.submittedQty;
-      const discrepancyQty = item.expectedQty - submittedQty;
-      return {
-        ...item,
-        submittedQty,
-        discrepancyQty,
-        isChecked: true,
-        notes: upd?.notes !== undefined ? upd.notes.trim() || null : item.notes,
-      };
-    });
-
-    const trxBmhpItems = updatedAllItems.filter(
-      (i) => i.transactionId === trx.id && i.itemType === 'BMHP' && i.bmhpItemId
-    );
-
-    set((s) => ({
-      handoverTransactionItems: updatedAllItems,
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === trx.id
-          ? {
-              ...t,
-              handedOverBy: payload.distributedBy.trim(),
-              cssdShift: payload.cssdShift ?? t.cssdShift,
-              referenceDocNo:
-                payload.referenceDocNo?.trim() || t.referenceDocNo,
-              notes: payload.notes?.trim() || t.notes,
-              status: 'DISTRIBUTED_PENDING_UNIT',
-              cssdApprovedBy: payload.distributedBy.trim(),
-              cssdApprovedAt: now,
-              updatedAt: now,
-            }
-          : t
-      ),
-      bmhpItems: s.bmhpItems.map((bmhp) => {
-        const matched = trxBmhpItems.find((i) => i.bmhpItemId === bmhp.id);
-        if (!matched) return bmhp;
-        return {
-          ...bmhp,
-          currentStock: Math.max(0, bmhp.currentStock - matched.submittedQty),
-          updatedAt: now,
-        };
-      }),
-    }));
-
-    get().showToast(
-      `Distribusi ${trx.transactionNo} disetujui CSSD & stok BMHP disesuaikan. Menunggu approve penerimaan dari Unit.`,
-      'success'
-    );
+    void (async () => {
+      try {
+        const res = await cssdApi.cssdApprove(normalizeId(payload.transactionId), {
+          cssdShift: payload.cssdShift ?? 'PAGI',
+          notes: payload.notes?.trim() || null,
+          items: (payload.verifiedItems ?? []).map((v) => ({
+            id: Number(v.itemId),
+            submittedQty: Math.max(0, v.submittedQty),
+            isChecked: v.isChecked,
+            itemCondition: v.itemCondition,
+            notes: v.notes?.trim() || null,
+          })),
+        });
+        await get().refreshFromServer();
+        get().showToast(res.message, 'success');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal menyetujui & mendistribusikan alat steril.'),
+          'error'
+        );
+      }
+    })();
   },
 
   approveSterileReceiptByUnit: (payload) => {
-    const trx = get().handoverTransactions.find(
-      (t) => t.id === payload.transactionId
-    );
-    if (!trx || trx.status !== 'DISTRIBUTED_PENDING_UNIT') return;
-
-    const now = new Date().toISOString();
-    const updateMap = new Map(payload.verifiedItems.map((v) => [v.itemId, v]));
-
-    let totalShortage = 0;
-    let hasDiscrepancy = false;
-
-    const updatedAllItems = get().handoverTransactionItems.map((item) => {
-      if (item.transactionId !== trx.id) return item;
-      const upd = updateMap.get(item.id);
-      const submittedQty = upd ? Math.max(0, upd.submittedQty) : item.submittedQty;
-      const discrepancyQty = item.expectedQty - submittedQty;
-      const condition: ItemCondition =
-        discrepancyQty > 0
-          ? 'MISSING'
-          : upd?.itemCondition ?? item.itemCondition;
-
-      if (discrepancyQty !== 0 || condition !== 'GOOD') {
-        hasDiscrepancy = true;
-      }
-      if (discrepancyQty > 0) {
-        totalShortage += discrepancyQty;
-      }
-
-      return {
-        ...item,
-        submittedQty,
-        discrepancyQty,
-        isChecked: upd ? upd.isChecked : true,
-        itemCondition: condition,
-        notes: upd?.notes !== undefined ? upd.notes.trim() || null : item.notes,
-      };
-    });
-
-    const affectedSetIds = new Set<string>();
-    if (trx.targetSetId) affectedSetIds.add(trx.targetSetId);
-    for (const item of updatedAllItems) {
-      if (item.transactionId === trx.id && item.instrumentSetId) {
-        affectedSetIds.add(item.instrumentSetId);
-      }
-    }
-
-    set((s) => ({
-      handoverTransactionItems: updatedAllItems,
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === trx.id
-          ? {
-              ...t,
-              receivedBy: payload.receivedBy.trim(),
-              notes: payload.notes?.trim() || t.notes,
-              hasDiscrepancy,
-              status: hasDiscrepancy
-                ? 'COMPLETED_WITH_DISCREPANCY'
-                : 'COMPLETED',
-              unitApprovedBy: payload.receivedBy.trim(),
-              unitApprovedAt: now,
-              updatedAt: now,
-            }
-          : t
-      ),
-      instrumentSets: s.instrumentSets.map((instSet) => {
-        if (!affectedSetIds.has(instSet.id)) return instSet;
-        const setHasIssue = updatedAllItems.some(
-          (i) =>
-            i.transactionId === trx.id &&
-            i.instrumentSetId === instSet.id &&
-            (i.discrepancyQty !== 0 || i.itemCondition !== 'GOOD')
+    void (async () => {
+      try {
+        const res = await cssdApi.unitApprove(normalizeId(payload.transactionId), {
+          notes: payload.notes?.trim() || null,
+          items: payload.verifiedItems.map((v) => ({
+            id: Number(v.itemId),
+            submittedQty: Math.max(0, v.submittedQty),
+            isChecked: v.isChecked,
+            itemCondition: v.itemCondition,
+            notes: v.notes?.trim() || null,
+          })),
+        });
+        await get().refreshFromServer();
+        get().showToast(
+          res.message,
+          res.transaction.hasDiscrepancy ? 'warning' : 'success'
         );
-        return {
-          ...instSet,
-          currentUnitId: trx.toUnitId,
-          status: setHasIssue ? 'INCOMPLETE' : 'IN_USE',
-          notes: setHasIssue
-            ? `Diterima Unit dengan selisih/tertahan item (${trx.transactionNo})`
-            : `Diterima lengkap oleh Unit (${trx.transactionNo})`,
-          updatedAt: now,
-        };
-      }),
-    }));
-
-    if (hasDiscrepancy) {
-      get().showToast(
-        `Penerimaan ${trx.transactionNo} dikonfirmasi Unit dengan catatan selisih (${totalShortage} item).`,
-        'warning'
-      );
-    } else {
-      get().showToast(
-        `Penerimaan ${trx.transactionNo} dikonfirmasi LENGKAP. ${affectedSetIds.size} set kini berpindah ke Unit.`,
-        'success'
-      );
-    }
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal mengonfirmasi penerimaan unit.'),
+          'error'
+        );
+      }
+    })();
   },
 
   // ==========================================
-  // ALUR 3: SUSULAN KEKURANGAN DI DOKUMEN / TRANSAKSI YANG SAMA
+  // ALUR 3: SUSULAN KEKURANGAN DUA SISI (DOKUMEN SAMA)
   // ==========================================
 
   submitFollowUpHandover: (payload) => {
-    const trx = get().handoverTransactions.find(
-      (t) => t.id === payload.transactionId
-    );
-    if (!trx) return;
-
-    const now = new Date().toISOString();
-    const followUpNote = payload.followUpNotes?.trim();
-
-    set((s) => ({
-      handoverTransactionItems: s.handoverTransactionItems.map((item) => {
-        if (item.transactionId !== trx.id) return item;
-        const added = Math.max(0, payload.addedQtyByItemId[item.id] ?? 0);
-        if (added <= 0) return item;
-        const tag = `[Susulan +${added} oleh ${payload.submittedBy.trim()}${
-          followUpNote ? `: ${followUpNote}` : ''
-        }]`;
-        return {
-          ...item,
-          notes: item.notes ? `${item.notes} | ${tag}` : tag,
-        };
-      }),
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === trx.id
-          ? {
-              ...t,
-              pendingFollowUpBy: payload.submittedBy.trim(),
-              pendingFollowUpAt: now,
-              notes: followUpNote
-                ? t.notes
-                  ? `${t.notes} | Susulan: ${followUpNote}`
-                  : `Susulan: ${followUpNote}`
-                : t.notes,
-              updatedAt: now,
-            }
-          : t
-      ),
-    }));
-
-    get().showToast(
-      `Pengajuan susulan kekurangan pada ${trx.transactionNo} dikirim. Menunggu approve CSSD di dokumen yang sama.`,
-      'info'
-    );
+    void (async () => {
+      try {
+        const res = await cssdApi.submitFollowUp(
+          normalizeId(payload.transactionId),
+          {
+            followUpNotes: payload.followUpNotes?.trim() || null,
+            addedQtyByItemId: payload.addedQtyByItemId,
+          }
+        );
+        await get().refreshFromServer();
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal mengirim susulan kekurangan.'),
+          'error'
+        );
+      }
+    })();
   },
 
   approveFollowUpHandover: (payload) => {
-    const trx = get().handoverTransactions.find(
-      (t) => t.id === payload.transactionId
-    );
-    if (!trx) return;
-
-    const now = new Date().toISOString();
-    let stillHasDiscrepancy = false;
-    let remainingShortage = 0;
-
-    const updatedAllItems = get().handoverTransactionItems.map((item) => {
-      if (item.transactionId !== trx.id) return item;
-      const followUpQty = Math.max(
-        0,
-        payload.approvedQtyByItemId[item.id] ?? 0
-      );
-      const nextSubmitted = Math.min(
-        item.expectedQty,
-        item.submittedQty + followUpQty
-      );
-      const nextDiscrepancy = item.expectedQty - nextSubmitted;
-      const nextCondition: ItemCondition =
-        nextDiscrepancy > 0 ? 'MISSING' : 'GOOD';
-
-      if (nextDiscrepancy !== 0 || nextCondition !== 'GOOD') {
-        stillHasDiscrepancy = true;
+    void (async () => {
+      try {
+        const res = await cssdApi.approveFollowUp(
+          normalizeId(payload.transactionId),
+          {
+            cssdShift: payload.cssdShift ?? null,
+            notes: payload.notes?.trim() || null,
+            approvedQtyByItemId: payload.approvedQtyByItemId,
+          }
+        );
+        await get().refreshFromServer();
+        get().showToast(
+          res.message,
+          res.transaction.hasDiscrepancy ? 'warning' : 'success'
+        );
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal meng-approve susulan kekurangan.'),
+          'error'
+        );
       }
-      if (nextDiscrepancy > 0) {
-        remainingShortage += nextDiscrepancy;
-      }
-
-      const approvalTag =
-        followUpQty > 0
-          ? `[Approve Susulan +${followUpQty} oleh ${payload.verifiedBy.trim()}]`
-          : null;
-
-      return {
-        ...item,
-        submittedQty: nextSubmitted,
-        discrepancyQty: nextDiscrepancy,
-        isChecked: true,
-        itemCondition: nextCondition,
-        notes: approvalTag
-          ? item.notes
-            ? `${item.notes} ${approvalTag}`
-            : approvalTag
-          : item.notes,
-      };
-    });
-
-    const targetSetId =
-      trx.targetSetId ??
-      updatedAllItems.find(
-        (i) => i.transactionId === trx.id && i.instrumentSetId
-      )?.instrumentSetId ??
-      null;
-
-    set((s) => ({
-      handoverTransactionItems: updatedAllItems,
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === trx.id
-          ? {
-              ...t,
-              receivedBy: payload.verifiedBy.trim(),
-              cssdShift: payload.cssdShift ?? t.cssdShift,
-              notes: payload.notes?.trim() || t.notes,
-              hasDiscrepancy: stillHasDiscrepancy,
-              status: stillHasDiscrepancy
-                ? 'COMPLETED_WITH_DISCREPANCY'
-                : 'COMPLETED',
-              cssdApprovedBy: payload.verifiedBy.trim(),
-              cssdApprovedAt: now,
-              pendingFollowUpBy: null,
-              pendingFollowUpAt: null,
-              updatedAt: now,
-            }
-          : t
-      ),
-      instrumentSets: s.instrumentSets.map((instSet) => {
-        if (!targetSetId || instSet.id !== targetSetId) return instSet;
-        if (!stillHasDiscrepancy) {
-          return {
-            ...instSet,
-            status: 'DIRTY',
-            notes: `Seluruh kekurangan pada ${trx.transactionNo} telah dilengkapi & di-approve CSSD.`,
-            updatedAt: now,
-          };
-        }
-        return {
-          ...instSet,
-          status: 'INCOMPLETE',
-          notes: `Sisa kurang ${remainingShortage} item pada ${trx.transactionNo}.`,
-          updatedAt: now,
-        };
-      }),
-    }));
-
-    if (stillHasDiscrepancy) {
-      get().showToast(
-        `Susulan pada ${trx.transactionNo} di-approve. Masih tersisa kekurangan ${remainingShortage} item.`,
-        'warning'
-      );
-    } else {
-      get().showToast(
-        `Susulan pada ${trx.transactionNo} di-approve LENGKAP. Status transaksi & blanko kini tuntas.`,
-        'success'
-      );
-    }
+    })();
   },
 
-  cancelHandoverTransaction: (transactionId, reason) => {
-    const now = new Date().toISOString();
-    set((s) => ({
-      handoverTransactions: s.handoverTransactions.map((t) =>
-        t.id === transactionId && t.status === 'PENDING_CSSD_APPROVAL'
-          ? {
-              ...t,
-              status: 'CANCELLED',
-              notes: reason?.trim() || t.notes,
-              updatedAt: now,
-            }
-          : t
-      ),
-    }));
-    get().showToast('Pengajuan serah-terima dibatalkan.', 'info');
+  cancelHandoverTransaction: (transactionId) => {
+    void (async () => {
+      try {
+        const res = await cssdApi.cancelHandover(normalizeId(transactionId));
+        await get().refreshFromServer();
+        get().showToast(res.message, 'info');
+      } catch (err) {
+        get().showToast(
+          getErrorMessage(err, 'Gagal membatalkan pengajuan transaksi.'),
+          'error'
+        );
+      }
+    })();
   },
 }));

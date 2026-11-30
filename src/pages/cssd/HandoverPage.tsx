@@ -1,6 +1,6 @@
 // src/pages/cssd/HandoverPage.tsx
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -15,9 +15,9 @@ import {
   Printer,
   Search,
   Send,
-  Sparkles,
   Trash2,
   Undo2,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -41,6 +41,12 @@ import type {
   PackagingType,
   SterilizationMethod,
 } from '../../types/cssd';
+import {
+  findCssdUnitId,
+  findUnitById,
+  isCssdUnit,
+  sameId,
+} from '../../utils/cssdHelpers';
 
 type UnitTab =
   | 'submit_dirty'
@@ -54,6 +60,15 @@ type UnitHistoryCategoryFilter =
   | 'PICKUP_FROM_CSSD'
   | 'FOLLOW_UP';
 type CssdTab = 'pending_cssd' | 'pending_unit' | 'history';
+
+interface SingleCartItem {
+  singleId: string;
+  code: string;
+  name: string;
+  brand: string;
+  qty: number;
+  unitMeasure: string;
+}
 
 const FORM_CATEGORY_LABELS: Record<HandoverFormCategory, string> = {
   DIRTY_GENERAL: 'Form 1 — Penyerahan Alat Kotor (Umum)',
@@ -70,19 +85,22 @@ const METHOD_LABELS: Record<SterilizationMethod, string> = {
 
 const QUICK_ANESTHESIA_ITEMS = ['Duk Anestesi', 'Laringoskop', 'Magil Tang'];
 
-function getDefaultSterileExpiryDate(daysAhead = 30): string {
-  const d = new Date();
-  d.setDate(d.getDate() + daysAhead);
-  return d.toISOString().slice(0, 10);
+interface HandoverPageProps {
+  preselectedSterileSetId?: string | null;
+  onClearPreselectedSterileSet?: () => void;
 }
 
-export const HandoverPage: React.FC = () => {
+export const HandoverPage: React.FC<HandoverPageProps> = ({
+  preselectedSterileSetId,
+  onClearPreselectedSterileSet,
+}) => {
   const {
     users,
     units,
     instrumentSets,
     setComponents,
     bmhpItems,
+    singleInstruments,
     handoverTransactions,
     handoverTransactionItems,
     currentUserId,
@@ -93,14 +111,16 @@ export const HandoverPage: React.FC = () => {
     approveSterileReceiptByUnit,
     submitFollowUpHandover,
     approveFollowUpHandover,
-    updateSetStatus,
     cancelHandoverTransaction,
   } = useCssdStore();
 
-  const currentUser = users.find((u) => u.id === currentUserId) ?? users[0];
+  const currentUser =
+    users.find((u) => sameId(u.id, currentUserId)) ?? users[0];
   const isCssd = currentUser?.role === 'CSSD' || currentUser?.role === 'ADMIN';
-  const myUnitId = currentUser?.unitId ?? 'unit-ok-01';
-  const myUnit = units.find((u) => u.id === myUnitId);
+  const cssdUnitId = useMemo(() => findCssdUnitId(units), [units]);
+  const myUnitId =
+    currentUser?.unitId ?? units.find((u) => !isCssdUnit(u))?.id ?? '';
+  const myUnit = findUnitById(units, myUnitId);
 
   const [unitTab, setUnitTab] = useState<UnitTab>('submit_dirty');
   const [unitHistoryFilter, setUnitHistoryFilter] =
@@ -108,14 +128,15 @@ export const HandoverPage: React.FC = () => {
   const [cssdTab, setCssdTab] = useState<CssdTab>('pending_cssd');
 
   // ==========================================
-  // FORM UNIT 1: PENYERAHAN ALAT KOTOR (SEARCHABLE)
+  // FORM UNIT 1: PENYERAHAN ALAT KOTOR (SET + ALAT SATUAN)
   // ==========================================
-  const setsInMyUnit = useMemo(
-    () => instrumentSets.filter((s) => s.currentUnitId === myUnitId),
-    [instrumentSets, myUnitId]
-  );
+  const setsInMyUnit = useMemo(() => {
+    if (!myUnitId) return [];
+    return instrumentSets.filter((s) => sameId(s.currentUnitId, myUnitId));
+  }, [instrumentSets, myUnitId]);
 
   const [dirtySetId, setDirtySetId] = useState<string>('');
+  const [dirtySkipSet, setDirtySkipSet] = useState<boolean>(false);
   const [dirtySetQuery, setDirtySetQuery] = useState<string>('');
   const [dirtyPickerOpen, setDirtyPickerOpen] = useState<boolean>(false);
 
@@ -129,13 +150,25 @@ export const HandoverPage: React.FC = () => {
     Record<string, number>
   >({});
 
-  const activeDirtySetId =
-    dirtySetId && setsInMyUnit.some((s) => s.id === dirtySetId)
+  // Keranjang Alat Satuan Kotor
+  const [selectedDirtySingleId, setSelectedDirtySingleId] = useState<string>(
+    singleInstruments[0]?.id ?? ''
+  );
+  const [dirtySingleQuery, setDirtySingleQuery] = useState<string>('');
+  const [dirtySinglePickerOpen, setDirtySinglePickerOpen] =
+    useState<boolean>(false);
+  const [selectedDirtySingleQty, setSelectedDirtySingleQty] =
+    useState<number>(1);
+  const [dirtySingleCart, setDirtySingleCart] = useState<SingleCartItem[]>([]);
+
+  const activeDirtySetId = dirtySkipSet
+    ? ''
+    : dirtySetId && setsInMyUnit.some((s) => sameId(s.id, dirtySetId))
       ? dirtySetId
       : setsInMyUnit[0]?.id ?? '';
 
   const activeDirtySet = useMemo(
-    () => setsInMyUnit.find((s) => s.id === activeDirtySetId) ?? null,
+    () => setsInMyUnit.find((s) => sameId(s.id, activeDirtySetId)) ?? null,
     [setsInMyUnit, activeDirtySetId]
   );
 
@@ -150,69 +183,141 @@ export const HandoverPage: React.FC = () => {
     );
   }, [setsInMyUnit, dirtySetQuery]);
 
+  const activeDirtySingleItem = useMemo(
+    () =>
+      singleInstruments.find((s) => sameId(s.id, selectedDirtySingleId)) ??
+      singleInstruments[0] ??
+      null,
+    [singleInstruments, selectedDirtySingleId]
+  );
+
+  const filteredDirtySingles = useMemo(() => {
+    const q = dirtySingleQuery.trim().toLowerCase();
+    if (!q) return singleInstruments;
+    return singleInstruments.filter(
+      (s) =>
+        s.code.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.brand.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+    );
+  }, [singleInstruments, dirtySingleQuery]);
+
   const effectiveDirtyFormCategory: HandoverFormCategory =
     dirtyFormCategoryOverride ??
     (activeDirtySet?.ownershipType === 'UNIT' ? 'UNIT_OWNED' : 'DIRTY_GENERAL');
 
   const dirtySetComponents = useMemo(
-    () => setComponents.filter((c) => c.instrumentSetId === activeDirtySetId),
+    () =>
+      activeDirtySetId
+        ? setComponents.filter((c) => sameId(c.instrumentSetId, activeDirtySetId))
+        : [],
     [setComponents, activeDirtySetId]
   );
 
+  const handleAddDirtySingleToCart = () => {
+    const found = activeDirtySingleItem;
+    if (!found || selectedDirtySingleQty < 1) return;
+    setDirtySingleCart((prev) => {
+      const exists = prev.find((i) => sameId(i.singleId, found.id));
+      if (exists) {
+        return prev.map((i) =>
+          sameId(i.singleId, found.id)
+            ? { ...i, qty: i.qty + selectedDirtySingleQty }
+            : i
+        );
+      }
+      return [
+        ...prev,
+        {
+          singleId: found.id,
+          code: found.code,
+          name: found.name,
+          brand: found.brand,
+          qty: selectedDirtySingleQty,
+          unitMeasure: found.unitMeasure,
+        },
+      ];
+    });
+    setDirtySingleQuery('');
+    setDirtySinglePickerOpen(false);
+  };
+
   const handleSubmitDirty = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeDirtySetId || !currentUser) return;
+    if (!currentUser || !myUnitId) return;
 
-    const items: CreateHandoverItemInput[] = dirtySetComponents.map((comp) => {
-      const submitted =
-        dirtySubmittedQty[comp.id] !== undefined
-          ? dirtySubmittedQty[comp.id]
-          : comp.expectedQty;
-      return {
-        itemType: 'SET_COMPONENT',
-        instrumentSetId: activeDirtySetId,
-        setComponentId: comp.id,
-        bmhpItemId: null,
-        itemNameSnapshot: comp.itemName,
-        expectedQty: comp.expectedQty,
-        submittedQty: Math.max(0, submitted),
-        isChecked: true,
-        itemCondition: submitted < comp.expectedQty ? 'MISSING' : 'GOOD',
-      };
-    });
+    const setItems: CreateHandoverItemInput[] = activeDirtySetId
+      ? dirtySetComponents.map((comp) => {
+          const submitted =
+            dirtySubmittedQty[comp.id] !== undefined
+              ? dirtySubmittedQty[comp.id]
+              : comp.expectedQty;
+          return {
+            itemType: 'SET_COMPONENT',
+            instrumentSetId: activeDirtySetId,
+            setComponentId: comp.id,
+            bmhpItemId: null,
+            singleInstrumentId: null,
+            itemNameSnapshot: comp.itemName,
+            expectedQty: comp.expectedQty,
+            submittedQty: Math.max(0, submitted),
+            isChecked: true,
+            itemCondition: submitted < comp.expectedQty ? 'MISSING' : 'GOOD',
+          };
+        })
+      : [];
+
+    const singleItems: CreateHandoverItemInput[] = dirtySingleCart.map((s) => ({
+      itemType: 'SINGLE_INSTRUMENT',
+      instrumentSetId: null,
+      setComponentId: null,
+      bmhpItemId: null,
+      singleInstrumentId: s.singleId,
+      itemNameSnapshot: `${s.name} [${s.brand}]`,
+      expectedQty: s.qty,
+      submittedQty: s.qty,
+      isChecked: true,
+      itemCondition: 'GOOD',
+      notes: `Kode: ${s.code}`,
+    }));
+
+    const allItems = [...setItems, ...singleItems];
+    if (allItems.length === 0) return;
 
     requestHandoverToCssd({
       fromUnitId: myUnitId,
       handedOverBy: currentUser.fullName,
-      targetSetId: activeDirtySetId,
+      targetSetId: activeDirtySetId || null,
       formCategory: effectiveDirtyFormCategory,
       sterilizationMethod: dirtyMethod,
       packagingType: dirtyPackaging,
       referenceDocNo: dirtyRefDoc,
       notes: dirtyNotes,
-      items,
+      items: allItems,
     });
 
     setDirtyRefDoc('');
     setDirtyNotes('');
     setDirtySetQuery('');
     setDirtySubmittedQty({});
+    setDirtySingleCart([]);
+    setDirtySkipSet(false);
     setDirtyFormCategoryOverride(null);
     setUnitTab('unit_queue');
   };
 
   // ==========================================
-  // FORM UNIT 2: KERANJANG MULTI-SET STERIL (SEARCHABLE) + ANESTESI + BMHP
+  // FORM UNIT 2: KERANJANG MULTI-SET STERIL + ANESTESI + ALAT SATUAN + BMHP
   // ==========================================
-  const availableSetsToRequest = useMemo(
-    () =>
-      instrumentSets.filter(
-        (s) =>
-          s.currentUnitId === 'unit-cssd' &&
-          (s.status === 'STERILE' || s.status === 'INCOMPLETE')
-      ),
-    [instrumentSets]
-  );
+  const availableSetsToRequest = useMemo(() => {
+    if (!cssdUnitId) return [];
+    return instrumentSets.filter(
+      (s) =>
+        sameId(s.currentUnitId, cssdUnitId) &&
+        (s.status === 'STERILE' || s.status === 'INCOMPLETE')
+    );
+  }, [instrumentSets, cssdUnitId]);
 
   const [sterileSetQuery, setSterileSetQuery] = useState<string>('');
   const [sterilePickerOpen, setSterilePickerOpen] = useState<boolean>(false);
@@ -220,6 +325,18 @@ export const HandoverPage: React.FC = () => {
   const [quickAnesthesiaCart, setQuickAnesthesiaCart] = useState<
     { name: string; qty: number }[]
   >([]);
+
+  // Keranjang Alat Satuan Steril
+  const [selectedSterileSingleId, setSelectedSterileSingleId] =
+    useState<string>(singleInstruments[0]?.id ?? '');
+  const [sterileSingleQuery, setSterileSingleQuery] = useState<string>('');
+  const [sterileSinglePickerOpen, setSterileSinglePickerOpen] =
+    useState<boolean>(false);
+  const [selectedSterileSingleQty, setSelectedSterileSingleQty] =
+    useState<number>(1);
+  const [sterileSingleCart, setSterileSingleCart] = useState<SingleCartItem[]>(
+    []
+  );
 
   const [sterileFormCategoryOverride, setSterileFormCategoryOverride] =
     useState<HandoverFormCategory | null>(null);
@@ -229,6 +346,34 @@ export const HandoverPage: React.FC = () => {
     useState<PackagingType>('POUCHES');
   const [sterileRefDoc, setSterileRefDoc] = useState('');
   const [sterileNotes, setSterileNotes] = useState('');
+
+  // Auto-prefill set yang dipilih dari tombol "Ajukan Pengambilan" di Dashboard Unit
+  useEffect(() => {
+    if (!preselectedSterileSetId || isCssd) return;
+
+    setUnitTab('request_sterile');
+
+    const targetSet = availableSetsToRequest.find((s) =>
+      sameId(s.id, preselectedSterileSetId)
+    );
+    if (targetSet) {
+      setSterileSetCart((prev) =>
+        prev.some((id) => sameId(id, targetSet.id))
+          ? prev
+          : [...prev, targetSet.id]
+      );
+      if (targetSet.category.toLowerCase().includes('ibs')) {
+        setSterileFormCategoryOverride('STERILE_IBS');
+      }
+    }
+
+    onClearPreselectedSterileSet?.();
+  }, [
+    preselectedSterileSetId,
+    isCssd,
+    availableSetsToRequest,
+    onClearPreselectedSterileSet,
+  ]);
 
   const [selectedBmhpId, setSelectedBmhpId] = useState<string>(
     bmhpItems[0]?.id ?? ''
@@ -241,7 +386,10 @@ export const HandoverPage: React.FC = () => {
   >([]);
 
   const availableSetsToPick = useMemo(
-    () => availableSetsToRequest.filter((s) => !sterileSetCart.includes(s.id)),
+    () =>
+      availableSetsToRequest.filter(
+        (s) => !sterileSetCart.some((id) => sameId(id, s.id))
+      ),
     [availableSetsToRequest, sterileSetCart]
   );
 
@@ -256,8 +404,31 @@ export const HandoverPage: React.FC = () => {
     );
   }, [availableSetsToPick, sterileSetQuery]);
 
+  const activeSterileSingleItem = useMemo(
+    () =>
+      singleInstruments.find((s) => sameId(s.id, selectedSterileSingleId)) ??
+      singleInstruments[0] ??
+      null,
+    [singleInstruments, selectedSterileSingleId]
+  );
+
+  const filteredSterileSingles = useMemo(() => {
+    const q = sterileSingleQuery.trim().toLowerCase();
+    if (!q) return singleInstruments;
+    return singleInstruments.filter(
+      (s) =>
+        s.code.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.brand.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+    );
+  }, [singleInstruments, sterileSingleQuery]);
+
   const activeBmhpItem = useMemo(
-    () => bmhpItems.find((b) => b.id === selectedBmhpId) ?? bmhpItems[0] ?? null,
+    () =>
+      bmhpItems.find((b) => sameId(b.id, selectedBmhpId)) ??
+      bmhpItems[0] ??
+      null,
     [bmhpItems, selectedBmhpId]
   );
 
@@ -277,7 +448,7 @@ export const HandoverPage: React.FC = () => {
     (myUnit?.category === 'OK' ? 'STERILE_IBS' : 'STERILE_GENERAL');
 
   const handleSelectSetToCart = (setId: string) => {
-    if (!setId || sterileSetCart.includes(setId)) return;
+    if (!setId || sterileSetCart.some((id) => sameId(id, setId))) return;
     setSterileSetCart((prev) => [...prev, setId]);
     setSterileSetQuery('');
     setSterilePickerOpen(false);
@@ -287,7 +458,7 @@ export const HandoverPage: React.FC = () => {
     const matchedMasterSet = availableSetsToRequest.find(
       (s) =>
         s.name.toLowerCase().includes(anestName.toLowerCase()) &&
-        !sterileSetCart.includes(s.id)
+        !sterileSetCart.some((id) => sameId(id, s.id))
     );
     if (matchedMasterSet) {
       setSterileSetCart((prev) => [...prev, matchedMasterSet.id]);
@@ -305,14 +476,44 @@ export const HandoverPage: React.FC = () => {
     });
   };
 
+  const handleAddSterileSingleToCart = () => {
+    const found = activeSterileSingleItem;
+    if (!found || selectedSterileSingleQty < 1) return;
+    setSterileSingleCart((prev) => {
+      const exists = prev.find((i) => sameId(i.singleId, found.id));
+      if (exists) {
+        return prev.map((i) =>
+          sameId(i.singleId, found.id)
+            ? { ...i, qty: i.qty + selectedSterileSingleQty }
+            : i
+        );
+      }
+      return [
+        ...prev,
+        {
+          singleId: found.id,
+          code: found.code,
+          name: found.name,
+          brand: found.brand,
+          qty: selectedSterileSingleQty,
+          unitMeasure: found.unitMeasure,
+        },
+      ];
+    });
+    setSterileSingleQuery('');
+    setSterileSinglePickerOpen(false);
+  };
+
   const handleAddBmhpToCart = () => {
     const found = activeBmhpItem;
     if (!found || selectedBmhpQty < 1) return;
     setBmhpCart((prev) => {
-      const exists = prev.find((i) => i.bmhpId === found.id);
+      const exists = prev.find((i) => sameId(i.bmhpId, found.id));
       if (exists) {
         return prev.map((i) =>
-          i.bmhpId === found.id ? { ...i, qty: i.qty + selectedBmhpQty } : i
+          sameId(i.bmhpId, found.id)
+            ? { ...i, qty: i.qty + selectedBmhpQty }
+            : i
         );
       }
       return [
@@ -331,13 +532,14 @@ export const HandoverPage: React.FC = () => {
 
   const handleSubmitSterileRequest = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || !myUnitId) return;
 
     const finalSetIds = sterileSetCart;
 
     if (
       finalSetIds.length === 0 &&
       quickAnesthesiaCart.length === 0 &&
+      sterileSingleCart.length === 0 &&
       bmhpCart.length === 0
     ) {
       return;
@@ -348,14 +550,14 @@ export const HandoverPage: React.FC = () => {
       const lastDirtyForSet = handoverTransactions.find(
         (t) =>
           t.transactionType === 'HANDOVER_TO_CSSD' &&
-          t.fromUnitId === myUnitId &&
-          t.targetSetId === setId
+          sameId(t.fromUnitId, myUnitId) &&
+          sameId(t.targetSetId, setId)
       );
       const heldAtUnitMap = new Map<string, number>();
       if (lastDirtyForSet) {
         for (const prevItem of handoverTransactionItems) {
           if (
-            prevItem.transactionId === lastDirtyForSet.id &&
+            sameId(prevItem.transactionId, lastDirtyForSet.id) &&
             prevItem.setComponentId &&
             prevItem.discrepancyQty > 0
           ) {
@@ -367,7 +569,9 @@ export const HandoverPage: React.FC = () => {
         }
       }
 
-      const comps = setComponents.filter((c) => c.instrumentSetId === setId);
+      const comps = setComponents.filter((c) =>
+        sameId(c.instrumentSetId, setId)
+      );
       if (comps.length > 0) {
         for (const comp of comps) {
           const heldAtUnit = heldAtUnitMap.get(comp.id) ?? 0;
@@ -377,6 +581,7 @@ export const HandoverPage: React.FC = () => {
             instrumentSetId: setId,
             setComponentId: comp.id,
             bmhpItemId: null,
+            singleInstrumentId: null,
             itemNameSnapshot: comp.itemName,
             expectedQty: comp.expectedQty,
             submittedQty: qtyFromCssd,
@@ -389,13 +594,14 @@ export const HandoverPage: React.FC = () => {
           });
         }
       } else {
-        const setObj = instrumentSets.find((s) => s.id === setId);
+        const setObj = instrumentSets.find((s) => sameId(s.id, setId));
         if (setObj) {
           setItems.push({
             itemType: 'SET_COMPONENT',
             instrumentSetId: setId,
             setComponentId: null,
             bmhpItemId: null,
+            singleInstrumentId: null,
             itemNameSnapshot: setObj.name,
             expectedQty: 1,
             submittedQty: 1,
@@ -412,6 +618,7 @@ export const HandoverPage: React.FC = () => {
         instrumentSetId: null,
         setComponentId: null,
         bmhpItemId: null,
+        singleInstrumentId: null,
         itemNameSnapshot: a.name,
         expectedQty: a.qty,
         submittedQty: a.qty,
@@ -420,11 +627,28 @@ export const HandoverPage: React.FC = () => {
         notes: 'ANESTESI',
       }));
 
+    const singleReqItems: CreateHandoverItemInput[] = sterileSingleCart.map(
+      (s) => ({
+        itemType: 'SINGLE_INSTRUMENT',
+        instrumentSetId: null,
+        setComponentId: null,
+        bmhpItemId: null,
+        singleInstrumentId: s.singleId,
+        itemNameSnapshot: `${s.name} [${s.brand}]`,
+        expectedQty: s.qty,
+        submittedQty: s.qty,
+        isChecked: false,
+        itemCondition: 'GOOD',
+        notes: `Kode: ${s.code}`,
+      })
+    );
+
     const bmhpReqItems: CreateHandoverItemInput[] = bmhpCart.map((b) => ({
       itemType: 'BMHP',
       instrumentSetId: null,
       setComponentId: null,
       bmhpItemId: b.bmhpId,
+      singleInstrumentId: null,
       itemNameSnapshot: b.name,
       expectedQty: b.qty,
       submittedQty: b.qty,
@@ -441,13 +665,20 @@ export const HandoverPage: React.FC = () => {
       packagingType: sterilePackaging,
       referenceDocNo: sterileRefDoc,
       notes: sterileNotes,
-      items: [...setItems, ...quickAnesthesiaItems, ...bmhpReqItems],
+      items: [
+        ...setItems,
+        ...quickAnesthesiaItems,
+        ...singleReqItems,
+        ...bmhpReqItems,
+      ],
     });
 
     setSterileSetCart([]);
     setQuickAnesthesiaCart([]);
+    setSterileSingleCart([]);
     setBmhpCart([]);
     setSterileSetQuery('');
+    setSterileSingleQuery('');
     setBmhpQuery('');
     setSterileRefDoc('');
     setSterileNotes('');
@@ -483,22 +714,24 @@ export const HandoverPage: React.FC = () => {
   const [followUpNoteInput, setFollowUpNoteInput] = useState('');
 
   const verifyingTrx = useMemo(
-    () => handoverTransactions.find((t) => t.id === verifyingTrxId) ?? null,
+    () =>
+      handoverTransactions.find((t) => sameId(t.id, verifyingTrxId)) ?? null,
     [handoverTransactions, verifyingTrxId]
   );
 
   const verifyingItems = useMemo(
     () =>
       verifyingTrx
-        ? handoverTransactionItems.filter(
-            (i) => i.transactionId === verifyingTrx.id
+        ? handoverTransactionItems.filter((i) =>
+            sameId(i.transactionId, verifyingTrx.id)
           )
         : [],
     [handoverTransactionItems, verifyingTrx]
   );
 
   const followUpTrx = useMemo(
-    () => handoverTransactions.find((t) => t.id === followUpTrxId) ?? null,
+    () =>
+      handoverTransactions.find((t) => sameId(t.id, followUpTrxId)) ?? null,
     [handoverTransactions, followUpTrxId]
   );
 
@@ -506,15 +739,16 @@ export const HandoverPage: React.FC = () => {
     () =>
       followUpTrx
         ? handoverTransactionItems.filter(
-            (i) => i.transactionId === followUpTrx.id && i.discrepancyQty > 0
+            (i) =>
+              sameId(i.transactionId, followUpTrx.id) && i.discrepancyQty > 0
           )
         : [],
     [handoverTransactionItems, followUpTrx]
   );
 
   const openVerificationPanel = (trx: HandoverTransaction) => {
-    const items = handoverTransactionItems.filter(
-      (i) => i.transactionId === trx.id
+    const items = handoverTransactionItems.filter((i) =>
+      sameId(i.transactionId, trx.id)
     );
     const initialDraft: Record<
       string,
@@ -541,7 +775,7 @@ export const HandoverPage: React.FC = () => {
 
   const openFollowUpPanel = (trx: HandoverTransaction) => {
     const shortages = handoverTransactionItems.filter(
-      (i) => i.transactionId === trx.id && i.discrepancyQty > 0
+      (i) => sameId(i.transactionId, trx.id) && i.discrepancyQty > 0
     );
     const initialQty: Record<string, number> = {};
     for (const item of shortages) {
@@ -557,7 +791,7 @@ export const HandoverPage: React.FC = () => {
 
     const isDirty = followUpTrx.transactionType === 'HANDOVER_TO_CSSD';
     const isFollowUpSubmitter = isDirty
-      ? !isCssd && followUpTrx.fromUnitId === myUnitId
+      ? !isCssd && sameId(followUpTrx.fromUnitId, myUnitId)
       : isCssd;
 
     if (isFollowUpSubmitter) {
@@ -658,21 +892,16 @@ export const HandoverPage: React.FC = () => {
       handoverTransactions.filter((t) => {
         if (t.status === 'PENDING_CSSD_APPROVAL') return true;
         const hasShortage = handoverTransactionItems.some(
-          (i) => i.transactionId === t.id && i.discrepancyQty > 0
+          (i) => sameId(i.transactionId, t.id) && i.discrepancyQty > 0
         );
         if (!hasShortage) return false;
-        // Alat kotor kurang -> Unit ajukan susulan -> menunggu approve CSSD
         if (
           t.transactionType === 'HANDOVER_TO_CSSD' &&
           Boolean(t.pendingFollowUpBy)
         ) {
           return true;
         }
-        // Pengambilan steril kurang -> CSSD perlu serahkan susulan
-        if (
-          t.transactionType === 'PICKUP_FROM_CSSD' &&
-          !t.pendingFollowUpBy
-        ) {
+        if (t.transactionType === 'PICKUP_FROM_CSSD' && !t.pendingFollowUpBy) {
           return true;
         }
         return false;
@@ -688,13 +917,12 @@ export const HandoverPage: React.FC = () => {
     [handoverTransactions]
   );
 
-  const myUnitTransactions = useMemo(
-    () =>
-      handoverTransactions.filter(
-        (t) => t.fromUnitId === myUnitId || t.toUnitId === myUnitId
-      ),
-    [handoverTransactions, myUnitId]
-  );
+  const myUnitTransactions = useMemo(() => {
+    if (!myUnitId) return [];
+    return handoverTransactions.filter(
+      (t) => sameId(t.fromUnitId, myUnitId) || sameId(t.toUnitId, myUnitId)
+    );
+  }, [handoverTransactions, myUnitId]);
 
   const myUnitPendingApprovalList = useMemo(
     () =>
@@ -708,13 +936,12 @@ export const HandoverPage: React.FC = () => {
     () =>
       myUnitTransactions.filter((t) =>
         handoverTransactionItems.some(
-          (item) => item.transactionId === t.id && item.discrepancyQty > 0
+          (item) => sameId(item.transactionId, t.id) && item.discrepancyQty > 0
         )
       ),
     [myUnitTransactions, handoverTransactionItems]
   );
 
-  // Riwayat khusus transaksi yang bukan lagi antrean "Perlu Approve Terima"
   const myUnitHistoryTransactions = useMemo(
     () =>
       myUnitTransactions.filter(
@@ -728,7 +955,7 @@ export const HandoverPage: React.FC = () => {
     if (unitHistoryFilter === 'FOLLOW_UP') {
       return myUnitHistoryTransactions.filter((t) =>
         handoverTransactionItems.some(
-          (item) => item.transactionId === t.id && item.discrepancyQty > 0
+          (item) => sameId(item.transactionId, t.id) && item.discrepancyQty > 0
         )
       );
     }
@@ -741,12 +968,15 @@ export const HandoverPage: React.FC = () => {
   // RENDER KARTU TRANSAKSI
   // ==========================================
   const renderTransactionCard = (trx: HandoverTransaction) => {
-    const fromU = units.find((u) => u.id === trx.fromUnitId);
-    const toU = units.find((u) => u.id === trx.toUnitId);
-    const items = handoverTransactionItems.filter(
-      (i) => i.transactionId === trx.id
+    const fromU = findUnitById(units, trx.fromUnitId);
+    const toU = findUnitById(units, trx.toUnitId);
+    const items = handoverTransactionItems.filter((i) =>
+      sameId(i.transactionId, trx.id)
     );
     const shortages = items.filter((i) => i.discrepancyQty > 0);
+    const hasSingleInstrument = items.some(
+      (i) => i.itemType === 'SINGLE_INSTRUMENT'
+    );
 
     const uniqueSetIds = new Set<string>();
     if (trx.targetSetId) uniqueSetIds.add(trx.targetSetId);
@@ -754,7 +984,7 @@ export const HandoverPage: React.FC = () => {
       if (i.instrumentSetId) uniqueSetIds.add(i.instrumentSetId);
     }
     const trxSets = Array.from(uniqueSetIds)
-      .map((id) => instrumentSets.find((s) => s.id === id))
+      .map((id) => instrumentSets.find((s) => sameId(s.id, id)))
       .filter((s): s is NonNullable<typeof s> => Boolean(s));
 
     const hasUnitOwnedSet = trxSets.some((s) => s.ownershipType === 'UNIT');
@@ -763,35 +993,26 @@ export const HandoverPage: React.FC = () => {
     const canUnitApproveReceipt =
       !isCssd &&
       trx.status === 'DISTRIBUTED_PENDING_UNIT' &&
-      trx.toUnitId === myUnitId;
+      sameId(trx.toUnitId, myUnitId);
     const canUnitCancel =
       !isCssd &&
       trx.status === 'PENDING_CSSD_APPROVAL' &&
       !trx.pendingFollowUpBy &&
-      (trx.fromUnitId === myUnitId || trx.toUnitId === myUnitId);
+      (sameId(trx.fromUnitId, myUnitId) || sameId(trx.toUnitId, myUnitId));
 
-    // Aturan susulan dua sisi:
-    // - Alat kotor (Unit -> CSSD): Unit serahkan susulan, CSSD approve.
-    // - Pengambilan steril (CSSD -> Unit): CSSD serahkan susulan, Unit approve.
     const isDirtyHandover = trx.transactionType === 'HANDOVER_TO_CSSD';
 
     const canSubmitFollowUp =
       shortages.length > 0 &&
       !trx.pendingFollowUpBy &&
       (isDirtyHandover
-        ? !isCssd && trx.fromUnitId === myUnitId
+        ? !isCssd && sameId(trx.fromUnitId, myUnitId)
         : isCssd);
 
     const canApproveFollowUp =
       shortages.length > 0 &&
       Boolean(trx.pendingFollowUpBy) &&
-      (isDirtyHandover
-        ? isCssd
-        : !isCssd && trx.toUnitId === myUnitId);
-
-    const setsInCssdFromTrx = isCssd
-      ? trxSets.filter((s) => s.currentUnitId === 'unit-cssd')
-      : [];
+      (isDirtyHandover ? isCssd : !isCssd && sameId(trx.toUnitId, myUnitId));
 
     return (
       <div
@@ -817,6 +1038,9 @@ export const HandoverPage: React.FC = () => {
               )}
               {hasUnitOwnedSet && (
                 <CssdBadge label="Alat Milik Unit" tone="purple" />
+              )}
+              {hasSingleInstrument && (
+                <CssdBadge label="Alat Satuan" tone="blue" />
               )}
               {trxSets.length > 1 && (
                 <CssdBadge label={`${trxSets.length} Set`} tone="blue" />
@@ -850,55 +1074,6 @@ export const HandoverPage: React.FC = () => {
               <Printer className="h-3.5 w-3.5 text-slate-600" />
               Cetak Blanko
             </button>
-
-            {setsInCssdFromTrx.map((s) => (
-              <div
-                key={s.id}
-                className="flex flex-wrap items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/60 px-2 py-1"
-              >
-                <span className="font-mono text-[11px] font-bold text-[#0F2C69]">
-                  {s.code}:
-                </span>
-                {s.status !== 'IN_PROCESSING' && s.status !== 'STERILE' && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateSetStatus(
-                        s.id,
-                        'IN_PROCESSING',
-                        s.sterileExpiredAt,
-                        `Sedang diproses di CSSD (${trx.transactionNo})`
-                      )
-                    }
-                    className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-300 hover:bg-amber-50"
-                  >
-                    Proses
-                  </button>
-                )}
-                {s.status !== 'STERILE' && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateSetStatus(
-                        s.id,
-                        'STERILE',
-                        s.sterileExpiredAt ?? getDefaultSterileExpiryDate(30),
-                        `Steril siap distribusi (${trx.transactionNo})`
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded bg-[#2E8B57] px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-[#246E45]"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    Tandai Steril
-                  </button>
-                )}
-                {s.status === 'STERILE' && (
-                  <span className="text-[11px] font-bold text-[#2E8B57]">
-                    ✓ Steril
-                  </span>
-                )}
-              </div>
-            ))}
 
             {canSubmitFollowUp && (
               <button
@@ -1002,9 +1177,13 @@ export const HandoverPage: React.FC = () => {
     followUpTrx?.transactionType === 'HANDOVER_TO_CSSD';
   const isFollowUpSubmitter = followUpTrx
     ? isFollowUpDirty
-      ? !isCssd && followUpTrx.fromUnitId === myUnitId
+      ? !isCssd && sameId(followUpTrx.fromUnitId, myUnitId)
       : isCssd
     : false;
+
+  const canSubmitDirtyForm =
+    Boolean(activeDirtySetId && dirtySetComponents.length > 0) ||
+    dirtySingleCart.length > 0;
 
   return (
     <div className="space-y-5">
@@ -1087,87 +1266,320 @@ export const HandoverPage: React.FC = () => {
             >
               <div className="border-b border-slate-100 pb-3">
                 <h2 className="text-sm font-bold text-[#0F2C69]">
-                  Pengajuan Penyerahan Alat Kotor ke CSSD ({myUnit?.code})
+                  Pengajuan Penyerahan Alat Kotor ke CSSD ({myUnit?.code ?? '-'})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Ketik kode atau nama set di unit untuk memilih lebih cepat.
+                  Anda dapat menyerahkan Set Kotor, Alat Satuan Kotor (per merk),
+                  atau gabungan keduanya dalam satu pengajuan.
                 </p>
               </div>
 
-              {setsInMyUnit.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500">
-                  Saat ini tidak ada set instrumen yang tercatat di unit{' '}
-                  <strong>{myUnit?.code}</strong>.
-                </div>
-              ) : (
-                <>
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="relative">
-                      <label className="mb-1 block text-xs font-semibold text-slate-700">
-                        Cari / Pilih Set di Unit
-                      </label>
-                      <div className="relative">
-                        <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
-                        <input
-                          type="text"
-                          value={
-                            dirtyPickerOpen
-                              ? dirtySetQuery
-                              : activeDirtySet
-                                ? `${activeDirtySet.code} — ${activeDirtySet.name}`
-                                : ''
-                          }
-                          onFocus={() => {
-                            setDirtyPickerOpen(true);
-                            setDirtySetQuery('');
-                          }}
-                          onChange={(e) => {
-                            setDirtySetQuery(e.target.value);
-                            setDirtyPickerOpen(true);
-                          }}
-                          placeholder="Ketik kode / nama set..."
-                          className="w-full rounded-lg border border-slate-300 py-2 pl-8 pr-7 text-xs font-medium focus:border-[#1D6FD8] focus:outline-none"
-                        />
-                        {dirtyPickerOpen && (
-                          <button
-                            type="button"
-                            onClick={() => setDirtyPickerOpen(false)}
-                            className="absolute right-2 top-2 text-slate-400 hover:text-slate-700"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="relative">
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Cari / Pilih Set di Unit
+                    </label>
+                    {activeDirtySet && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDirtySkipSet(true);
+                          setDirtySetId('');
+                          setDirtyPickerOpen(false);
+                        }}
+                        className="text-[11px] font-semibold text-rose-600 hover:underline"
+                      >
+                        Tanpa Set
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={
+                        dirtyPickerOpen
+                          ? dirtySetQuery
+                          : activeDirtySet
+                            ? `${activeDirtySet.code} — ${activeDirtySet.name}`
+                            : ''
+                      }
+                      onFocus={() => {
+                        setDirtyPickerOpen(true);
+                        setDirtySetQuery('');
+                      }}
+                      onChange={(e) => {
+                        setDirtySetQuery(e.target.value);
+                        setDirtyPickerOpen(true);
+                      }}
+                      placeholder={
+                        setsInMyUnit.length === 0
+                          ? 'Tidak ada set di unit (opsional)'
+                          : 'Tanpa Set — klik untuk pilih set...'
+                      }
+                      className="w-full rounded-lg border border-slate-300 py-2 pl-8 pr-7 text-xs font-medium focus:border-[#1D6FD8] focus:outline-none"
+                    />
+                    {dirtyPickerOpen && (
+                      <button
+                        type="button"
+                        onClick={() => setDirtyPickerOpen(false)}
+                        className="absolute right-2 top-2 text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
 
-                      {dirtyPickerOpen && (
-                        <div className="absolute z-30 mt-1 max-h-52 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg">
-                          {filteredDirtySets.length === 0 ? (
-                            <div className="px-3 py-2.5 text-xs text-slate-400">
-                              Tidak ada set yang cocok.
+                  {dirtyPickerOpen && (
+                    <div className="absolute z-30 mt-1 max-h-52 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDirtySkipSet(true);
+                          setDirtySetId('');
+                          setDirtyPickerOpen(false);
+                          setDirtySetQuery('');
+                        }}
+                        className="flex w-full items-center border-b border-slate-100 px-3 py-2 text-left text-xs font-semibold text-slate-500 hover:bg-slate-50"
+                      >
+                        — Tanpa Set (Hanya Serahkan Alat Satuan) —
+                      </button>
+                      {filteredDirtySets.length === 0 ? (
+                        <div className="px-3 py-2.5 text-xs text-slate-400">
+                          Tidak ada set di unit yang cocok.
+                        </div>
+                      ) : (
+                        filteredDirtySets.map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              setDirtySkipSet(false);
+                              setDirtySetId(s.id);
+                              setDirtyFormCategoryOverride(null);
+                              setDirtySubmittedQty({});
+                              setDirtyPickerOpen(false);
+                              setDirtySetQuery('');
+                            }}
+                            className={`flex w-full flex-col border-b border-slate-100 px-3 py-2 text-left text-xs last:border-none hover:bg-blue-50 ${
+                              sameId(s.id, activeDirtySetId)
+                                ? 'bg-blue-50/70'
+                                : ''
+                            }`}
+                          >
+                            <span className="font-mono font-bold text-[#0F2C69]">
+                              {s.code}{' '}
+                              {s.ownershipType === 'UNIT'
+                                ? '[Milik Unit]'
+                                : ''}
+                            </span>
+                            <span className="text-slate-700">{s.name}</span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    Jenis Formulir
+                  </label>
+                  <select
+                    value={effectiveDirtyFormCategory}
+                    onChange={(e) =>
+                      setDirtyFormCategoryOverride(
+                        e.target.value as HandoverFormCategory
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  >
+                    <option value="DIRTY_GENERAL">
+                      {FORM_CATEGORY_LABELS.DIRTY_GENERAL}
+                    </option>
+                    <option value="UNIT_OWNED">
+                      {FORM_CATEGORY_LABELS.UNIT_OWNED}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    Metode Sterilisasi / DTT
+                  </label>
+                  <select
+                    value={dirtyMethod}
+                    onChange={(e) =>
+                      setDirtyMethod(e.target.value as SterilizationMethod)
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  >
+                    <option value="STEAM">Steam</option>
+                    <option value="GAS_PLASMA">Gas Plasma</option>
+                    <option value="DTT">DTT</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    Permintaan Kemasan
+                  </label>
+                  <select
+                    value={dirtyPackaging}
+                    onChange={(e) =>
+                      setDirtyPackaging(e.target.value as PackagingType)
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  >
+                    <option value="POUCHES">Pouches</option>
+                    <option value="WRAPPING">Wrapping</option>
+                  </select>
+                </div>
+              </div>
+
+              {activeDirtySet && dirtySetComponents.length > 0 && (
+                <div className="overflow-hidden rounded-xl border border-slate-200">
+                  <div className="bg-slate-50 px-4 py-2.5 text-xs font-bold text-slate-700">
+                    Ceklist Jumlah Komponen Set ({activeDirtySet.code})
+                  </div>
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-t border-slate-200 bg-slate-50 text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2">Nama Instrumen</th>
+                        <th className="px-4 py-2 text-center">Qty Standar</th>
+                        <th className="px-4 py-2 text-center">
+                          Qty Diserahkan
+                        </th>
+                        <th className="px-4 py-2 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {dirtySetComponents.map((comp) => {
+                        const sub =
+                          dirtySubmittedQty[comp.id] !== undefined
+                            ? dirtySubmittedQty[comp.id]
+                            : comp.expectedQty;
+                        const diff = comp.expectedQty - sub;
+                        return (
+                          <tr key={comp.id}>
+                            <td className="px-4 py-2.5 font-medium text-slate-900">
+                              {comp.itemName}
+                              <span className="ml-1.5 font-mono text-[11px] text-slate-400">
+                                ({comp.itemCode})
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-center font-semibold">
+                              {comp.expectedQty} {comp.unitMeasure}
+                            </td>
+                            <td className="px-4 py-2.5 text-center">
+                              <input
+                                type="number"
+                                min={0}
+                                max={comp.expectedQty}
+                                value={sub}
+                                onChange={(e) =>
+                                  setDirtySubmittedQty((prev) => ({
+                                    ...prev,
+                                    [comp.id]: Number(e.target.value),
+                                  }))
+                                }
+                                className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center text-xs font-semibold"
+                              />
+                            </td>
+                            <td className="px-4 py-2.5 text-right">
+                              {diff > 0 ? (
+                                <CssdBadge
+                                  label={`Kurang ${diff}`}
+                                  tone="rose"
+                                />
+                              ) : (
+                                <CssdBadge label="Lengkap" tone="emerald" />
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Blok Pengembalian Alat Satuan Kotor */}
+              <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/40 p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                  <Wrench className="h-3.5 w-3.5 text-amber-700" />
+                  Alat Satuan / Tambahan Kotor yang Dikembalikan — Opsional
+                </div>
+
+                {singleInstruments.length === 0 ? (
+                  <div className="text-xs text-slate-500">
+                    Belum ada master alat satuan terdaftar di CSSD.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <div className="relative min-w-[240px] flex-1">
+                      <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                      <input
+                        type="text"
+                        value={
+                          dirtySinglePickerOpen
+                            ? dirtySingleQuery
+                            : activeDirtySingleItem
+                              ? `${activeDirtySingleItem.code} — ${activeDirtySingleItem.name} [${activeDirtySingleItem.brand}]`
+                              : ''
+                        }
+                        onFocus={() => {
+                          setDirtySinglePickerOpen(true);
+                          setDirtySingleQuery('');
+                        }}
+                        onChange={(e) => {
+                          setDirtySingleQuery(e.target.value);
+                          setDirtySinglePickerOpen(true);
+                        }}
+                        placeholder="Ketik kode, nama alat, atau merk..."
+                        className="w-full rounded-lg border border-amber-300 bg-white py-2 pl-8 pr-7 text-xs focus:border-amber-500 focus:outline-none"
+                      />
+                      {dirtySinglePickerOpen && (
+                        <button
+                          type="button"
+                          onClick={() => setDirtySinglePickerOpen(false)}
+                          className="absolute right-2 top-2 text-slate-400 hover:text-slate-700"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
+                      {dirtySinglePickerOpen && (
+                        <div className="absolute z-30 mt-1 max-h-48 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+                          {filteredDirtySingles.length === 0 ? (
+                            <div className="px-3 py-2 text-xs text-slate-400">
+                              Alat satuan tidak ditemukan.
                             </div>
                           ) : (
-                            filteredDirtySets.map((s) => (
+                            filteredDirtySingles.map((s) => (
                               <button
                                 key={s.id}
                                 type="button"
                                 onClick={() => {
-                                  setDirtySetId(s.id);
-                                  setDirtyFormCategoryOverride(null);
-                                  setDirtySubmittedQty({});
-                                  setDirtyPickerOpen(false);
-                                  setDirtySetQuery('');
+                                  setSelectedDirtySingleId(s.id);
+                                  setDirtySinglePickerOpen(false);
+                                  setDirtySingleQuery('');
                                 }}
-                                className={`flex w-full flex-col border-b border-slate-100 px-3 py-2 text-left text-xs last:border-none hover:bg-blue-50 ${
-                                  s.id === activeDirtySetId ? 'bg-blue-50/70' : ''
-                                }`}
+                                className="flex w-full items-center justify-between border-b border-slate-100 px-3 py-2 text-left text-xs last:border-none hover:bg-amber-50"
                               >
-                                <span className="font-mono font-bold text-[#0F2C69]">
-                                  {s.code}{' '}
-                                  {s.ownershipType === 'UNIT'
-                                    ? '[Milik Unit]'
-                                    : ''}
+                                <span>
+                                  <strong className="font-mono">
+                                    {s.code}
+                                  </strong>{' '}
+                                  — {s.name}{' '}
+                                  <span className="font-semibold text-blue-700">
+                                    [{s.brand}]
+                                  </span>
                                 </span>
-                                <span className="text-slate-700">{s.name}</span>
+                                <span className="text-[11px] font-semibold text-slate-500">
+                                  Di Unit: {s.inUseStock} {s.unitMeasure}
+                                </span>
                               </button>
                             ))
                           )}
@@ -1175,153 +1587,84 @@ export const HandoverPage: React.FC = () => {
                       )}
                     </div>
 
-                    <div>
-                      <label className="mb-1 block text-xs font-semibold text-slate-700">
-                        Jenis Formulir
-                      </label>
-                      <select
-                        value={effectiveDirtyFormCategory}
-                        onChange={(e) =>
-                          setDirtyFormCategoryOverride(
-                            e.target.value as HandoverFormCategory
-                          )
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                      >
-                        <option value="DIRTY_GENERAL">
-                          {FORM_CATEGORY_LABELS.DIRTY_GENERAL}
-                        </option>
-                        <option value="UNIT_OWNED">
-                          {FORM_CATEGORY_LABELS.UNIT_OWNED}
-                        </option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-semibold text-slate-700">
-                        Metode Sterilisasi / DTT
-                      </label>
-                      <select
-                        value={dirtyMethod}
-                        onChange={(e) =>
-                          setDirtyMethod(e.target.value as SterilizationMethod)
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                      >
-                        <option value="STEAM">Steam</option>
-                        <option value="GAS_PLASMA">Gas Plasma</option>
-                        <option value="DTT">DTT</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-semibold text-slate-700">
-                        Permintaan Kemasan
-                      </label>
-                      <select
-                        value={dirtyPackaging}
-                        onChange={(e) =>
-                          setDirtyPackaging(e.target.value as PackagingType)
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                      >
-                        <option value="POUCHES">Pouches</option>
-                        <option value="WRAPPING">Wrapping</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="overflow-hidden rounded-xl border border-slate-200">
-                    <div className="bg-slate-50 px-4 py-2.5 text-xs font-bold text-slate-700">
-                      Ceklist Jumlah Komponen yang Diserahkan Unit
-                    </div>
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-t border-slate-200 bg-slate-50 text-slate-500">
-                        <tr>
-                          <th className="px-4 py-2">Nama Instrumen</th>
-                          <th className="px-4 py-2 text-center">Qty Standar</th>
-                          <th className="px-4 py-2 text-center">
-                            Qty Diserahkan
-                          </th>
-                          <th className="px-4 py-2 text-right">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {dirtySetComponents.map((comp) => {
-                          const sub =
-                            dirtySubmittedQty[comp.id] !== undefined
-                              ? dirtySubmittedQty[comp.id]
-                              : comp.expectedQty;
-                          const diff = comp.expectedQty - sub;
-                          return (
-                            <tr key={comp.id}>
-                              <td className="px-4 py-2.5 font-medium text-slate-900">
-                                {comp.itemName}
-                                <span className="ml-1.5 font-mono text-[11px] text-slate-400">
-                                  ({comp.itemCode})
-                                </span>
-                              </td>
-                              <td className="px-4 py-2.5 text-center font-semibold">
-                                {comp.expectedQty} {comp.unitMeasure}
-                              </td>
-                              <td className="px-4 py-2.5 text-center">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={comp.expectedQty}
-                                  value={sub}
-                                  onChange={(e) =>
-                                    setDirtySubmittedQty((prev) => ({
-                                      ...prev,
-                                      [comp.id]: Number(e.target.value),
-                                    }))
-                                  }
-                                  className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-center text-xs font-semibold"
-                                />
-                              </td>
-                              <td className="px-4 py-2.5 text-right">
-                                {diff > 0 ? (
-                                  <CssdBadge
-                                    label={`Kurang ${diff}`}
-                                    tone="rose"
-                                  />
-                                ) : (
-                                  <CssdBadge label="Lengkap" tone="emerald" />
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <div className="grid gap-3 sm:grid-cols-2">
                     <input
-                      value={dirtyRefDoc}
-                      onChange={(e) => setDirtyRefDoc(e.target.value)}
-                      placeholder="No. Lampiran Hard File / Form Fisik (Opsional)"
-                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                      type="number"
+                      min={1}
+                      value={selectedDirtySingleQty}
+                      onChange={(e) =>
+                        setSelectedDirtySingleQty(
+                          Math.max(1, Number(e.target.value) || 1)
+                        )
+                      }
+                      className="w-20 rounded-lg border border-amber-300 bg-white px-2.5 py-2 text-center text-xs"
                     />
-                    <input
-                      value={dirtyNotes}
-                      onChange={(e) => setDirtyNotes(e.target.value)}
-                      placeholder="Catatan tambahan (misal: kondisi instrumen, keterangan kurang)..."
-                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                    />
-                  </div>
-
-                  <div className="flex justify-end">
                     <button
-                      type="submit"
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-amber-700"
+                      type="button"
+                      onClick={handleAddDirtySingleToCart}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-700 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-800"
                     >
-                      <Send className="h-3.5 w-3.5" />
-                      Ajukan Penyerahan Alat Kotor ke CSSD
+                      <Plus className="h-3.5 w-3.5" /> Tambah Alat
                     </button>
                   </div>
-                </>
-              )}
+                )}
+
+                {dirtySingleCart.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {dirtySingleCart.map((item) => (
+                      <div
+                        key={item.singleId}
+                        className="flex items-center justify-between rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-xs"
+                      >
+                        <span>
+                          <strong className="font-mono">{item.code}</strong> —{' '}
+                          <strong>{item.name}</strong>{' '}
+                          <span className="text-blue-700">[{item.brand}]</span>{' '}
+                          — {item.qty} {item.unitMeasure}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDirtySingleCart((prev) =>
+                              prev.filter(
+                                (i) => !sameId(i.singleId, item.singleId)
+                              )
+                            )
+                          }
+                          className="text-rose-600 hover:text-rose-800"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <input
+                  value={dirtyRefDoc}
+                  onChange={(e) => setDirtyRefDoc(e.target.value)}
+                  placeholder="No. Lampiran Hard File / Form Fisik (Opsional)"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+                <input
+                  value={dirtyNotes}
+                  onChange={(e) => setDirtyNotes(e.target.value)}
+                  placeholder="Catatan tambahan (misal: kondisi instrumen, keterangan kurang)..."
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={!canSubmitDirtyForm}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:bg-slate-300"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Ajukan Penyerahan Alat Kotor ke CSSD
+                </button>
+              </div>
             </form>
           )}
 
@@ -1332,11 +1675,12 @@ export const HandoverPage: React.FC = () => {
             >
               <div className="border-b border-slate-100 pb-3">
                 <h2 className="text-sm font-bold text-[#0F2C69]">
-                  Pengajuan Pengambilan Alat Steril & BMHP ({myUnit?.code})
+                  Pengajuan Pengambilan Alat Steril, Alat Satuan &amp; BMHP (
+                  {myUnit?.code ?? '-'})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Ketik kode atau nama set/BMHP untuk mencari secara instan lalu
-                  klik untuk memasukkan ke keranjang.
+                  Ketik kode, nama set, alat satuan (merk), atau BMHP lalu
+                  masukkan ke keranjang permintaan.
                 </p>
               </div>
 
@@ -1446,6 +1790,7 @@ export const HandoverPage: React.FC = () => {
                 </div>
               )}
 
+              {/* Keranjang Set Instrumen */}
               <div className="space-y-2.5 rounded-xl border border-blue-200 bg-blue-50/30 p-3.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-[#0F2C69]">
@@ -1528,7 +1873,7 @@ export const HandoverPage: React.FC = () => {
                 {sterileSetCart.length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     {sterileSetCart.map((setId) => {
-                      const s = instrumentSets.find((x) => x.id === setId);
+                      const s = instrumentSets.find((x) => sameId(x.id, setId));
                       if (!s) return null;
                       const isAnes = s.category
                         .toLowerCase()
@@ -1560,7 +1905,7 @@ export const HandoverPage: React.FC = () => {
                             type="button"
                             onClick={() =>
                               setSterileSetCart((prev) =>
-                                prev.filter((id) => id !== setId)
+                                prev.filter((id) => !sameId(id, setId))
                               )
                             }
                             className="text-rose-600 hover:text-rose-800"
@@ -1574,6 +1919,153 @@ export const HandoverPage: React.FC = () => {
                 )}
               </div>
 
+              {/* Keranjang Tambahan Alat Satuan / Instrumen Lepas (Per Merk) */}
+              <div className="space-y-2.5 rounded-xl border border-cyan-200 bg-cyan-50/40 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-cyan-950">
+                    <Wrench className="h-3.5 w-3.5 text-cyan-700" />
+                    Tambahan Alat Satuan / Instrumen Lepas (Per Merk) — Opsional
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {sterileSingleCart.length} jenis dipilih
+                  </span>
+                </div>
+
+                {singleInstruments.length === 0 ? (
+                  <div className="text-xs text-slate-500">
+                    Belum ada master alat satuan terdaftar di CSSD.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <div className="relative min-w-[240px] flex-1">
+                      <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                      <input
+                        type="text"
+                        value={
+                          sterileSinglePickerOpen
+                            ? sterileSingleQuery
+                            : activeSterileSingleItem
+                              ? `${activeSterileSingleItem.code} — ${activeSterileSingleItem.name} [${activeSterileSingleItem.brand}] (Steril: ${activeSterileSingleItem.sterileStock} ${activeSterileSingleItem.unitMeasure})`
+                              : ''
+                        }
+                        onFocus={() => {
+                          setSterileSinglePickerOpen(true);
+                          setSterileSingleQuery('');
+                        }}
+                        onChange={(e) => {
+                          setSterileSingleQuery(e.target.value);
+                          setSterileSinglePickerOpen(true);
+                        }}
+                        placeholder="Ketik kode, nama alat satuan, atau merk..."
+                        className="w-full rounded-lg border border-cyan-300 bg-white py-2 pl-8 pr-7 text-xs focus:border-cyan-600 focus:outline-none"
+                      />
+                      {sterileSinglePickerOpen && (
+                        <button
+                          type="button"
+                          onClick={() => setSterileSinglePickerOpen(false)}
+                          className="absolute right-2 top-2 text-slate-400 hover:text-slate-700"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
+                      {sterileSinglePickerOpen && (
+                        <div className="absolute z-30 mt-1 max-h-48 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+                          {filteredSterileSingles.length === 0 ? (
+                            <div className="px-3 py-2 text-xs text-slate-400">
+                              Alat satuan tidak ditemukan.
+                            </div>
+                          ) : (
+                            filteredSterileSingles.map((s) => (
+                              <button
+                                key={s.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSterileSingleId(s.id);
+                                  setSterileSinglePickerOpen(false);
+                                  setSterileSingleQuery('');
+                                }}
+                                className="flex w-full items-center justify-between border-b border-slate-100 px-3 py-2 text-left text-xs last:border-none hover:bg-cyan-50"
+                              >
+                                <span>
+                                  <strong className="font-mono">
+                                    {s.code}
+                                  </strong>{' '}
+                                  — {s.name}{' '}
+                                  <span className="font-semibold text-blue-700">
+                                    [{s.brand}]
+                                  </span>
+                                </span>
+                                <span
+                                  className={`text-[11px] font-semibold ${
+                                    s.sterileStock > 0
+                                      ? 'text-emerald-700'
+                                      : 'text-rose-600'
+                                  }`}
+                                >
+                                  Steril: {s.sterileStock} {s.unitMeasure}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <input
+                      type="number"
+                      min={1}
+                      value={selectedSterileSingleQty}
+                      onChange={(e) =>
+                        setSelectedSterileSingleQty(
+                          Math.max(1, Number(e.target.value) || 1)
+                        )
+                      }
+                      className="w-20 rounded-lg border border-cyan-300 bg-white px-2.5 py-2 text-center text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddSterileSingleToCart}
+                      className="inline-flex items-center gap-1 rounded-lg bg-cyan-700 px-3 py-2 text-xs font-semibold text-white hover:bg-cyan-800"
+                    >
+                      <Plus className="h-3.5 w-3.5" /> Tambah Alat
+                    </button>
+                  </div>
+                )}
+
+                {sterileSingleCart.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {sterileSingleCart.map((item) => (
+                      <div
+                        key={item.singleId}
+                        className="flex items-center justify-between rounded-lg border border-cyan-200 bg-white px-3 py-1.5 text-xs"
+                      >
+                        <span>
+                          <strong className="font-mono">{item.code}</strong> —{' '}
+                          <strong>{item.name}</strong>{' '}
+                          <span className="text-blue-700">[{item.brand}]</span>{' '}
+                          — {item.qty} {item.unitMeasure}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSterileSingleCart((prev) =>
+                              prev.filter(
+                                (i) => !sameId(i.singleId, item.singleId)
+                              )
+                            )
+                          }
+                          className="text-rose-600 hover:text-rose-800"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Keranjang BMHP */}
               <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                 <div className="text-xs font-bold text-slate-700">
                   Tambahan Kemasan / BMHP (Kasa, Deppers, Kapas, Linen) —
@@ -1675,7 +2167,7 @@ export const HandoverPage: React.FC = () => {
                           type="button"
                           onClick={() =>
                             setBmhpCart((prev) =>
-                              prev.filter((i) => i.bmhpId !== item.bmhpId)
+                              prev.filter((i) => !sameId(i.bmhpId, item.bmhpId))
                             )
                           }
                           className="text-rose-600 hover:text-rose-800"
@@ -1709,6 +2201,7 @@ export const HandoverPage: React.FC = () => {
                   disabled={
                     sterileSetCart.length === 0 &&
                     quickAnesthesiaCart.length === 0 &&
+                    sterileSingleCart.length === 0 &&
                     bmhpCart.length === 0
                   }
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#2E8B57] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#246E45] disabled:bg-slate-300"
@@ -1826,7 +2319,7 @@ export const HandoverPage: React.FC = () => {
               }`}
             >
               <ClipboardCheck className="h-4 w-4" />
-              Antrean Verifikasi & Susulan CSSD ({pendingCssdList.length})
+              Antrean Verifikasi &amp; Susulan CSSD ({pendingCssdList.length})
             </button>
 
             <button
@@ -1884,7 +2377,13 @@ export const HandoverPage: React.FC = () => {
 
           {cssdTab === 'history' && (
             <div className="space-y-3">
-              {handoverTransactions.map(renderTransactionCard)}
+              {handoverTransactions.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-400">
+                  Belum ada riwayat transaksi tercatat.
+                </div>
+              ) : (
+                handoverTransactions.map(renderTransactionCard)
+              )}
             </div>
           )}
         </>

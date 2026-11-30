@@ -25,6 +25,9 @@ export const App: React.FC = () => {
   } = useAuthStore();
 
   const [activeMenu, setActiveMenu] = useState<CssdMenuKey>('cssd_dashboard');
+  const [preselectedSterileSetId, setPreselectedSterileSetId] = useState<
+    string | null
+  >(null);
 
   useEffect(() => {
     void restoreSession();
@@ -34,7 +37,7 @@ export const App: React.FC = () => {
     if (!authUser) return;
     setActiveMenu(getDefaultMenuForRole(authUser.role));
 
-    // Sinkronisasi otomatis setiap 10 detik agar notifikasi & bunyi real-time antar-unit
+    // Sinkronisasi otomatis setiap 10 detik agar notifikasi & status real-time antar-unit
     const timer = window.setInterval(() => {
       void syncFromServer(true);
     }, 10000);
@@ -54,6 +57,18 @@ export const App: React.FC = () => {
     return <LoginPage />;
   }
 
+  const handleSelectMenu = (menu: CssdMenuKey) => {
+    if (menu !== 'unit_handover') {
+      setPreselectedSterileSetId(null);
+    }
+    setActiveMenu(menu);
+  };
+
+  const handleRequestPickupSetFromDashboard = (setId: string) => {
+    setPreselectedSterileSetId(setId);
+    setActiveMenu('unit_handover');
+  };
+
   const renderContent = () => {
     switch (activeMenu) {
       case 'admin_master':
@@ -69,12 +84,25 @@ export const App: React.FC = () => {
       case 'cssd_reports':
         return <ReportsPage />;
       case 'unit_dashboard':
-        return <UnitDashboardPage />;
+        return (
+          <UnitDashboardPage
+            onRequestPickupSet={handleRequestPickupSetFromDashboard}
+          />
+        );
       case 'unit_handover':
-        return <HandoverPage />;
+        return (
+          <HandoverPage
+            preselectedSterileSetId={preselectedSterileSetId}
+            onClearPreselectedSterileSet={() =>
+              setPreselectedSterileSetId(null)
+            }
+          />
+        );
       default:
         return getDefaultMenuForRole(authUser.role) === 'unit_dashboard' ? (
-          <UnitDashboardPage />
+          <UnitDashboardPage
+            onRequestPickupSet={handleRequestPickupSetFromDashboard}
+          />
         ) : (
           <CssdDashboardPage />
         );
@@ -82,7 +110,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <CssdLayout activeMenu={activeMenu} onSelectMenu={setActiveMenu}>
+    <CssdLayout activeMenu={activeMenu} onSelectMenu={handleSelectMenu}>
       {renderContent()}
     </CssdLayout>
   );

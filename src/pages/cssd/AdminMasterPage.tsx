@@ -1,6 +1,6 @@
 // src/pages/cssd/AdminMasterPage.tsx
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Check,
@@ -15,22 +15,25 @@ import {
   X,
 } from 'lucide-react';
 import { CssdBadge, RoleBadge } from '../../components/cssd/CssdBadges';
+import { cssdApi } from '../../lib/cssdApi';
 import { useCssdStore } from '../../store/useCssdStore';
-import type {
-  Unit,
-  UnitCategory,
-  UnitImportExportRow,
-  User,
-  UserImportExportRow,
-  UserRole,
-} from '../../types/cssd';
+import type { Unit, UnitCategory, User, UserRole } from '../../types/cssd';
 import {
-  downloadCsvFile,
-  downloadUnitsTemplate,
-  downloadUsersTemplate,
-  parseUnitsCsv,
-  parseUsersCsv,
-} from '../../utils/cssdCsv';
+  downloadUnitsExcelTemplate,
+  downloadUsersExcelTemplate,
+  exportUnitsToExcel,
+  exportUsersToExcel,
+  parseUnitsExcelFile,
+  parseUsersExcelFile,
+  type UnitExcelImportRow,
+  type UserExcelImportRow,
+} from '../../utils/cssdExcel';
+import {
+  findCssdUnitId,
+  findUnitById,
+  isCssdUnit,
+  sameId,
+} from '../../utils/cssdHelpers';
 
 type AdminTab = 'units' | 'users';
 
@@ -47,8 +50,6 @@ export const AdminMasterPage: React.FC = () => {
     updateUser,
     deleteUser,
     toggleUserActive,
-    importUnits,
-    importUsers,
     showToast,
   } = useCssdStore();
 
@@ -56,9 +57,14 @@ export const AdminMasterPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // ==========================================
-  // FORM TAMBAH & EDIT UNIT
-  // ==========================================
+  const defaultNonCssdUnitId = useMemo(() => {
+    const nonCssd = units.find((u) => !isCssdUnit(u) && u.isActive);
+    return nonCssd?.id ?? units[0]?.id ?? '';
+  }, [units]);
+
+  const cssdUnitId = useMemo(() => findCssdUnitId(units) ?? '', [units]);
+
+  // Form Tambah & Edit Unit
   const [unitCode, setUnitCode] = useState('');
   const [unitName, setUnitName] = useState('');
   const [unitCategory, setUnitCategory] = useState<UnitCategory>('RANAP');
@@ -69,30 +75,34 @@ export const AdminMasterPage: React.FC = () => {
   const [editUnitCategory, setEditUnitCategory] =
     useState<UnitCategory>('RANAP');
 
-  // ==========================================
-  // FORM TAMBAH & EDIT USER
-  // ==========================================
+  // Form Tambah & Edit User
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
   const [userRole, setUserRole] = useState<UserRole>('UNIT');
-  const [userUnitId, setUserUnitId] = useState<string>('unit-ok-01');
+  const [userUnitId, setUserUnitId] = useState<string>('');
 
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [editUsername, setEditUsername] = useState('');
   const [editFullName, setEditFullName] = useState('');
   const [editUserRole, setEditUserRole] = useState<UserRole>('UNIT');
-  const [editUserUnitId, setEditUserUnitId] = useState<string>('unit-ok-01');
+  const [editUserUnitId, setEditUserUnitId] = useState<string>('');
 
-  // ==========================================
-  // CSV IMPORT PREVIEW
-  // ==========================================
+  // Sinkronkan default unit saat daftar units selesai dimuat dari API
+  useEffect(() => {
+    if (!userUnitId && defaultNonCssdUnitId) {
+      setUserUnitId(defaultNonCssdUnitId);
+    }
+  }, [userUnitId, defaultNonCssdUnitId]);
+
+  // Excel Import Preview
   const [importPreviewUnits, setImportPreviewUnits] = useState<
-    UnitImportExportRow[] | null
+    UnitExcelImportRow[] | null
   >(null);
   const [importPreviewUsers, setImportPreviewUsers] = useState<
-    UserImportExportRow[] | null
+    UserExcelImportRow[] | null
   >(null);
   const [importErrors, setImportErrors] = useState<string[]>([]);
+  const [isImporting, setIsImporting] = useState(false);
 
   const filteredUnits = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -116,9 +126,7 @@ export const AdminMasterPage: React.FC = () => {
     );
   }, [users, search]);
 
-  // ==========================================
-  // HANDLERS UNIT
-  // ==========================================
+  // Handlers Unit
   const handleAddUnit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!unitCode.trim() || !unitName.trim()) return;
@@ -150,17 +158,22 @@ export const AdminMasterPage: React.FC = () => {
     }
   };
 
-  // ==========================================
-  // HANDLERS USER
-  // ==========================================
+  // Handlers User
   const handleAddUser = (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !fullName.trim()) return;
+    const chosenUnitId =
+      userRole === 'ADMIN'
+        ? null
+        : userRole === 'CSSD'
+          ? cssdUnitId || userUnitId || null
+          : userUnitId || defaultNonCssdUnitId || null;
+
     addUser({
       username,
       fullName,
       role: userRole,
-      unitId: userRole === 'ADMIN' ? null : userUnitId,
+      unitId: chosenUnitId,
     });
     setUsername('');
     setFullName('');
@@ -171,7 +184,7 @@ export const AdminMasterPage: React.FC = () => {
     setEditUsername(u.username);
     setEditFullName(u.fullName);
     setEditUserRole(u.role);
-    setEditUserUnitId(u.unitId ?? 'unit-cssd');
+    setEditUserUnitId(u.unitId ?? cssdUnitId ?? defaultNonCssdUnitId);
   };
 
   const saveEditUser = (userId: string) => {
@@ -180,7 +193,7 @@ export const AdminMasterPage: React.FC = () => {
       username: editUsername,
       fullName: editFullName,
       role: editUserRole,
-      unitId: editUserRole === 'ADMIN' ? null : editUserUnitId,
+      unitId: editUserRole === 'ADMIN' ? null : editUserUnitId || null,
     });
     setEditingUserId(null);
   };
@@ -191,66 +204,122 @@ export const AdminMasterPage: React.FC = () => {
     }
   };
 
-  // ==========================================
-  // CSV HANDLERS
-  // ==========================================
-  const handleExportCsv = () => {
+  // Excel Handlers (Template, Export, Import)
+  const handleDownloadTemplate = () => {
     if (activeTab === 'units') {
-      downloadCsvFile(
-        'export_unit_rs_cssd.csv',
-        ['code', 'name', 'category', 'isActive'],
-        units.map((u) => [u.code, u.name, u.category, u.isActive])
-      );
-      showToast('Export CSV Unit RS berhasil diunduh.', 'info');
+      downloadUnitsExcelTemplate();
+      showToast('Template Excel Master Unit (.xlsx) berhasil diunduh.', 'info');
     } else {
-      downloadCsvFile(
-        'export_user_cssd.csv',
-        ['username', 'fullName', 'role', 'unitCode', 'isActive'],
-        users.map((u) => {
-          const unit = u.unitId ? units.find((x) => x.id === u.unitId) : null;
-          return [u.username, u.fullName, u.role, unit?.code ?? '', u.isActive];
-        })
-      );
-      showToast('Export CSV User & Staf berhasil diunduh.', 'info');
+      downloadUsersExcelTemplate(units);
+      showToast('Template Excel Master User (.xlsx) berhasil diunduh.', 'info');
     }
   };
 
-  const handleCsvFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleExportExcel = () => {
+    if (activeTab === 'units') {
+      exportUnitsToExcel(units);
+      showToast('Export Excel Unit RS (.xlsx) berhasil diunduh.', 'info');
+    } else {
+      exportUsersToExcel(users, units);
+      showToast('Export Excel User & Staf (.xlsx) berhasil diunduh.', 'info');
+    }
+  };
+
+  const handleExcelFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result ?? '');
-      if (activeTab === 'units') {
-        const res = parseUnitsCsv(text);
-        setImportPreviewUnits(res.validRows);
-        setImportPreviewUsers(null);
-        setImportErrors(res.errors);
-      } else {
-        const res = parseUsersCsv(text);
-        setImportPreviewUsers(res.validRows);
-        setImportPreviewUnits(null);
-        setImportErrors(res.errors);
-      }
-    };
-    reader.readAsText(file);
     e.target.value = '';
+    if (!file) return;
+
+    try {
+      setImportErrors([]);
+      if (activeTab === 'units') {
+        const rows = await parseUnitsExcelFile(file);
+        setImportPreviewUnits(rows);
+        setImportPreviewUsers(null);
+        if (rows.length === 0) {
+          setImportErrors([
+            'Tidak ada baris valid yang terbaca. Pastikan header kolom sesuai Template Excel Master Unit.',
+          ]);
+        }
+      } else {
+        const rows = await parseUsersExcelFile(file);
+        setImportPreviewUsers(rows);
+        setImportPreviewUnits(null);
+        if (rows.length === 0) {
+          setImportErrors([
+            'Tidak ada baris valid yang terbaca. Pastikan header kolom sesuai Template Excel Master User.',
+          ]);
+        }
+      }
+    } catch (err) {
+      setImportPreviewUnits(null);
+      setImportPreviewUsers(null);
+      setImportErrors([
+        err instanceof Error
+          ? err.message
+          : 'Gagal membaca file Excel. Pastikan format file adalah .xlsx atau .xls.',
+      ]);
+    }
   };
 
-  const confirmImport = () => {
-    if (importPreviewUnits) {
-      importUnits(importPreviewUnits);
-    } else if (importPreviewUsers) {
-      importUsers(importPreviewUsers);
-    }
-    setImportPreviewUnits(null);
-    setImportPreviewUsers(null);
+  const confirmImport = async () => {
+    if (isImporting) return;
+    setIsImporting(true);
     setImportErrors([]);
+
+    try {
+      if (importPreviewUnits && importPreviewUnits.length > 0) {
+        const res = await cssdApi.importUnits(importPreviewUnits);
+        const fresh = await cssdApi.bootstrap();
+        useCssdStore.setState({
+          units: fresh.units,
+          users: fresh.users,
+          instrumentSets: fresh.instrumentSets,
+          setComponents: fresh.setComponents,
+          bmhpItems: fresh.bmhpItems,
+          handoverTransactions: fresh.handoverTransactions,
+          handoverTransactionItems: fresh.handoverTransactionItems,
+        });
+        showToast(res.message, 'success');
+        setImportPreviewUnits(null);
+      } else if (importPreviewUsers && importPreviewUsers.length > 0) {
+        const res = await cssdApi.importUsers(importPreviewUsers);
+        const fresh = await cssdApi.bootstrap();
+        useCssdStore.setState({
+          units: fresh.units,
+          users: fresh.users,
+          instrumentSets: fresh.instrumentSets,
+          setComponents: fresh.setComponents,
+          bmhpItems: fresh.bmhpItems,
+          handoverTransactions: fresh.handoverTransactions,
+          handoverTransactionItems: fresh.handoverTransactionItems,
+        });
+        showToast(
+          res.message,
+          res.skippedRows.length > 0 ? 'warning' : 'success'
+        );
+        setImportPreviewUsers(null);
+        if (res.skippedRows.length > 0) {
+          setImportErrors(res.skippedRows);
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengimpor data ke server Laravel.';
+      setImportErrors([msg]);
+      showToast(msg, 'error');
+    } finally {
+      setIsImporting(false);
+    }
   };
 
   return (
     <div className="space-y-5">
-      {/* Toolbar Tab & CSV */}
+      {/* Toolbar Tab & Excel */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-2">
           <button
@@ -258,6 +327,9 @@ export const AdminMasterPage: React.FC = () => {
             onClick={() => {
               setActiveTab('units');
               setSearch('');
+              setImportPreviewUnits(null);
+              setImportPreviewUsers(null);
+              setImportErrors([]);
             }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'units'
@@ -274,6 +346,9 @@ export const AdminMasterPage: React.FC = () => {
             onClick={() => {
               setActiveTab('users');
               setSearch('');
+              setImportPreviewUnits(null);
+              setImportPreviewUsers(null);
+              setImportErrors([]);
             }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'users'
@@ -282,30 +357,26 @@ export const AdminMasterPage: React.FC = () => {
             }`}
           >
             <Users className="h-4 w-4" />
-            User & Staf ({users.length})
+            User &amp; Staf ({users.length})
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              activeTab === 'units'
-                ? downloadUnitsTemplate()
-                : downloadUsersTemplate()
-            }
+            onClick={handleDownloadTemplate}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
           >
             <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
-            Unduh Template
+            Template Excel
           </button>
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={handleExportExcel}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
           >
             <Download className="h-3.5 w-3.5 text-blue-600" />
-            Export CSV
+            Export Excel
           </button>
           <button
             type="button"
@@ -313,44 +384,48 @@ export const AdminMasterPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-700"
           >
             <Upload className="h-3.5 w-3.5" />
-            Import CSV
+            Import Excel
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
-            onChange={handleCsvFileChange}
+            accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+            onChange={handleExcelFileChange}
             className="hidden"
           />
         </div>
       </div>
 
-      {/* Preview Import CSV */}
+      {/* Preview Import Excel */}
       {(importPreviewUnits || importPreviewUsers || importErrors.length > 0) && (
         <div className="space-y-2 rounded-xl border border-cyan-200 bg-cyan-50/50 p-4 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <strong className="text-slate-900">
-              Preview Import CSV:{' '}
+              Preview Import Excel:{' '}
               {importPreviewUnits
-                ? `${importPreviewUnits.length} baris Unit siap masuk`
+                ? `${importPreviewUnits.length} baris Unit siap disimpan ke database`
                 : importPreviewUsers
-                  ? `${importPreviewUsers.length} baris User siap masuk`
-                  : '0 baris valid'}
+                  ? `${importPreviewUsers.length} baris User siap disimpan ke database`
+                  : 'Catatan Import'}
             </strong>
             <div className="flex gap-2">
+              {(importPreviewUnits || importPreviewUsers) && (
+                <button
+                  type="button"
+                  onClick={confirmImport}
+                  disabled={
+                    isImporting ||
+                    ((importPreviewUnits?.length ?? 0) === 0 &&
+                      (importPreviewUsers?.length ?? 0) === 0)
+                  }
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:bg-slate-300"
+                >
+                  {isImporting ? 'Menyimpan...' : 'Simpan Import ke Server'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={confirmImport}
-                disabled={
-                  (importPreviewUnits?.length ?? 0) === 0 &&
-                  (importPreviewUsers?.length ?? 0) === 0
-                }
-                className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:bg-slate-300"
-              >
-                Simpan Import
-              </button>
-              <button
-                type="button"
+                disabled={isImporting}
                 onClick={() => {
                   setImportPreviewUnits(null);
                   setImportPreviewUsers(null);
@@ -358,7 +433,7 @@ export const AdminMasterPage: React.FC = () => {
                 }}
                 className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700"
               >
-                Batal
+                Tutup
               </button>
             </div>
           </div>
@@ -383,9 +458,7 @@ export const AdminMasterPage: React.FC = () => {
         />
       </div>
 
-      {/* ========================================== */}
-      {/* TAB 1: MASTER UNIT RS                      */}
-      {/* ========================================== */}
+      {/* TAB 1: MASTER UNIT RS */}
       {activeTab === 'units' && (
         <div className="space-y-4">
           <form
@@ -441,7 +514,7 @@ export const AdminMasterPage: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredUnits.map((u) => {
-                    const isEditing = editingUnitId === u.id;
+                    const isEditing = sameId(editingUnitId, u.id);
                     return (
                       <tr key={u.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3 font-mono font-bold text-slate-800">
@@ -530,7 +603,7 @@ export const AdminMasterPage: React.FC = () => {
                               >
                                 {u.isActive ? 'Nonaktifkan' : 'Aktifkan'}
                               </button>
-                              {u.id !== 'unit-cssd' && (
+                              {!isCssdUnit(u) && (
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteUnit(u)}
@@ -553,9 +626,7 @@ export const AdminMasterPage: React.FC = () => {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* TAB 2: MASTER USER & STAF                  */}
-      {/* ========================================== */}
+      {/* TAB 2: MASTER USER & STAF */}
       {activeTab === 'users' && (
         <div className="space-y-4">
           <form
@@ -578,7 +649,15 @@ export const AdminMasterPage: React.FC = () => {
             />
             <select
               value={userRole}
-              onChange={(e) => setUserRole(e.target.value as UserRole)}
+              onChange={(e) => {
+                const nextRole = e.target.value as UserRole;
+                setUserRole(nextRole);
+                if (nextRole === 'CSSD' && cssdUnitId) {
+                  setUserUnitId(cssdUnitId);
+                } else if (nextRole === 'UNIT' && defaultNonCssdUnitId) {
+                  setUserUnitId(defaultNonCssdUnitId);
+                }
+              }}
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs sm:col-span-2"
             >
               <option value="ADMIN">ADMIN</option>
@@ -588,14 +667,18 @@ export const AdminMasterPage: React.FC = () => {
             <select
               value={userUnitId}
               onChange={(e) => setUserUnitId(e.target.value)}
-              disabled={userRole === 'ADMIN'}
+              disabled={userRole === 'ADMIN' || units.length === 0}
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs disabled:bg-slate-100 sm:col-span-2"
             >
-              {units.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.code} — {u.name}
-                </option>
-              ))}
+              {units.length === 0 ? (
+                <option value="">Memuat unit...</option>
+              ) : (
+                units.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.code} — {u.name}
+                  </option>
+                ))
+              )}
             </select>
             <button
               type="submit"
@@ -620,10 +703,8 @@ export const AdminMasterPage: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredUsers.map((u) => {
-                    const isEditing = editingUserId === u.id;
-                    const unit = u.unitId
-                      ? units.find((x) => x.id === u.unitId)
-                      : null;
+                    const isEditing = sameId(editingUserId, u.id);
+                    const unit = findUnitById(units, u.unitId);
                     return (
                       <tr key={u.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3 font-mono font-bold text-slate-800">
@@ -728,7 +809,7 @@ export const AdminMasterPage: React.FC = () => {
                               >
                                 {u.isActive ? 'Nonaktifkan' : 'Aktifkan'}
                               </button>
-                              {u.id !== currentUserId && (
+                              {!sameId(u.id, currentUserId) && (
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteUser(u)}

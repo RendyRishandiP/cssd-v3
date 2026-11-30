@@ -4,7 +4,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { FileSpreadsheet, Printer } from 'lucide-react';
 import { HospitalLogo } from '../../components/cssd/HospitalLogo';
 import { useCssdStore } from '../../store/useCssdStore';
-import { downloadCsvFile } from '../../utils/cssdCsv';
+import { exportTableToExcel } from '../../utils/cssdExcel';
 
 interface DistributionReportRow {
   no: number;
@@ -283,25 +283,26 @@ export const ReportsPage: React.FC = () => {
     };
   }, [filteredRows]);
 
-  const handleExportCsv = () => {
-    downloadCsvFile(
-      `laporan_harian_distribusi_cssd_${selectedMonth}.csv`,
+  const handleExportExcel = () => {
+    exportTableToExcel(
+      `Laporan_Harian_Distribusi_CSSD_${selectedMonth}.xlsx`,
+      'Laporan_CSSD',
       [
         'No',
-        'No_Transaksi',
+        'No Transaksi',
         'Tanggal',
-        'Instalasi_Pengambil',
-        'Nama_Alat',
-        'Jumlah_Item',
-        'Indikator_3_Jam_Pengambilan',
-        'Indikator_3_Jam_Penyerahan',
-        'Indikator_7_Kontaminasi_Tidak',
-        'Indikator_2_Ketersediaan_Ada',
-        'Tanggal_Penyerahan',
-        'Jam_Penyerahan',
-        'Indikator_8_Durasi_Jam',
-        'Indikator_1_Lengkap',
-        'Indikator_1_Tidak_Lengkap',
+        'Instalasi Pengambil',
+        'Nama Alat',
+        'Jumlah Item',
+        'Indikator 3 - Jam Pengambilan',
+        'Indikator 3 - Jam Penyerahan',
+        'Indikator 7 - Bebas Kontaminasi',
+        'Indikator 2 - Ketersediaan Ada',
+        'Tanggal Penyerahan',
+        'Jam Penyerahan',
+        'Indikator 8 - Durasi Jam',
+        'Indikator 1 - Lengkap',
+        'Indikator 1 - Tidak Lengkap',
         'Keterangan',
       ],
       filteredRows.map((r) => [
@@ -413,11 +414,11 @@ export const ReportsPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={handleExportExcel}
             className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-2 text-xs font-semibold text-[#1E6B43] hover:bg-emerald-100"
           >
             <FileSpreadsheet className="h-4 w-4 text-[#2E8B57]" />
-            Export CSV
+            Export Excel
           </button>
           <button
             type="button"
@@ -463,7 +464,7 @@ export const ReportsPage: React.FC = () => {
             {kpiSummary.total}
           </div>
           <div className="text-[10px] text-slate-500">
-            Tercatat jam ambil & serah
+            Tercatat jam ambil &amp; serah
           </div>
         </div>
 
@@ -498,7 +499,7 @@ export const ReportsPage: React.FC = () => {
             <HospitalLogo size="lg" />
             <div className="report-title flex-1 text-center font-bold leading-snug text-[#0F2C69]">
               <h2 className="text-sm font-extrabold uppercase">
-                LAPORAN HARIAN DISTRIBUSI & INDIKATOR MUTU CSSD
+                LAPORAN HARIAN DISTRIBUSI &amp; INDIKATOR MUTU CSSD
               </h2>
               <div className="text-xs">
                 INSTALASI CSSD — RSU DJUANSIH MAJALENGKA

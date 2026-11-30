@@ -1,6 +1,6 @@
 // src/pages/cssd/InventoryPage.tsx
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -17,6 +17,7 @@ import {
   Syringe,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -27,25 +28,39 @@ import {
   TransactionStatusBadge,
 } from '../../components/cssd/CssdBadges';
 import { SetDetailDrawer } from '../../components/cssd/SetDetailDrawer';
+import { cssdApi } from '../../lib/cssdApi';
 import { useCssdStore } from '../../store/useCssdStore';
 import type {
-  BmhpImportExportRow,
   BmhpItem,
   InstrumentSet,
-  InstrumentSetComponentImportExportRow,
   InstrumentSetStatus,
   SetOwnershipType,
+  SingleInstrument,
 } from '../../types/cssd';
 import {
-  downloadBmhpTemplate,
-  downloadCsvFile,
-  downloadSetsTemplate,
-  parseBmhpCsv,
-  parseSetsCsv,
-} from '../../utils/cssdCsv';
+  downloadBmhpExcelTemplate,
+  downloadInstrumentSetExcelTemplate,
+  downloadSingleInstrumentsExcelTemplate,
+  exportBmhpToExcel,
+  exportInstrumentSetsToExcel,
+  exportSingleInstrumentsToExcel,
+  parseBmhpExcelFile,
+  parseInstrumentSetExcelFile,
+  parseSingleInstrumentsExcelFile,
+  type BmhpExcelImportRow,
+  type InstrumentSetExcelImportRow,
+  type SingleInstrumentExcelImportRow,
+} from '../../utils/cssdExcel';
+import {
+  findCssdUnitId,
+  findUnitById,
+  isCssdUnit,
+  sameId,
+} from '../../utils/cssdHelpers';
 
-type InventoryTab = 'bmhp' | 'sets_distribution';
+type InventoryTab = 'bmhp' | 'sets_distribution' | 'single_instruments';
 type BmhpFilter = 'ALL' | 'LOW_STOCK' | 'EXPIRY_ALERT';
+type SingleFilter = 'ALL' | 'LOW_STOCK' | 'IN_CIRCULATION';
 
 interface DraftComponentRow {
   itemCode: string;
@@ -76,12 +91,18 @@ const DEFAULT_BMHP_CATEGORIES = [
   'Lainnya',
 ];
 
+function toDateInputValue(isoOrDate: string | null | undefined): string {
+  if (!isoOrDate) return '';
+  return isoOrDate.slice(0, 10);
+}
+
 export const InventoryPage: React.FC = () => {
   const {
     units,
     instrumentSets,
     setComponents,
     bmhpItems,
+    singleInstruments,
     handoverTransactions,
     handoverTransactionItems,
     addBmhpItem,
@@ -91,19 +112,25 @@ export const InventoryPage: React.FC = () => {
     addInstrumentSet,
     updateInstrumentSet,
     deleteInstrumentSet,
-    importBmhpItems,
-    importInstrumentSetsWithComponents,
+    addSingleInstrument,
+    updateSingleInstrument,
+    deleteSingleInstrument,
+    updateSingleInstrumentStock,
+    refreshFromServer,
     showToast,
   } = useCssdStore();
 
   const [activeTab, setActiveTab] = useState<InventoryTab>('bmhp');
   const [search, setSearch] = useState('');
   const [bmhpFilter, setBmhpFilter] = useState<BmhpFilter>('ALL');
+  const [singleFilter, setSingleFilter] = useState<SingleFilter>('ALL');
   const [selectedUnitId, setSelectedUnitId] = useState<string>('ALL');
   const [drawerSetId, setDrawerSetId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Daftar kategori dinamis (bawaan + kategori yang sudah ada di data + tambahan user)
+  const cssdUnitId = useMemo(() => findCssdUnitId(units), [units]);
+
+  // Daftar kategori dinamis
   const [customSetCategories, setCustomSetCategories] = useState<string[]>([]);
   const [newSetCategoryInput, setNewSetCategoryInput] = useState('');
 
@@ -115,9 +142,10 @@ export const InventoryPage: React.FC = () => {
       ...DEFAULT_SET_CATEGORIES,
       ...customSetCategories,
       ...instrumentSets.map((s) => s.category).filter(Boolean),
+      ...singleInstruments.map((s) => s.category).filter(Boolean),
     ]);
     return Array.from(merged);
-  }, [customSetCategories, instrumentSets]);
+  }, [customSetCategories, instrumentSets, singleInstruments]);
 
   const bmhpCategoryOptions = useMemo(() => {
     const merged = new Set<string>([
@@ -128,14 +156,18 @@ export const InventoryPage: React.FC = () => {
     return Array.from(merged);
   }, [customBmhpCategories, bmhpItems]);
 
-  // State CSV Import Preview
+  // State Excel Import Preview
   const [importPreviewBmhp, setImportPreviewBmhp] = useState<
-    BmhpImportExportRow[] | null
+    BmhpExcelImportRow[] | null
   >(null);
   const [importPreviewSets, setImportPreviewSets] = useState<
-    InstrumentSetComponentImportExportRow[] | null
+    InstrumentSetExcelImportRow[] | null
+  >(null);
+  const [importPreviewSingles, setImportPreviewSingles] = useState<
+    SingleInstrumentExcelImportRow[] | null
   >(null);
   const [importErrors, setImportErrors] = useState<string[]>([]);
+  const [isImporting, setIsImporting] = useState(false);
 
   // State form tambah BMHP baru
   const [showAddBmhp, setShowAddBmhp] = useState(false);
@@ -157,9 +189,38 @@ export const InventoryPage: React.FC = () => {
   const [editBmhpMinStock, setEditBmhpMinStock] = useState(0);
   const [editBmhpExp, setEditBmhpExp] = useState('');
 
+  // State form tambah Alat Satuan (per Merk)
+  const [showAddSingle, setShowAddSingle] = useState(false);
+  const [singleCode, setSingleCode] = useState('');
+  const [singleName, setSingleName] = useState('');
+  const [singleBrand, setSingleBrand] = useState('');
+  const [singleCategory, setSingleCategory] = useState('Bedah Umum / IBS');
+  const [singleMeasure, setSingleMeasure] = useState('Pcs');
+  const [singleSterileStock, setSingleSterileStock] = useState(5);
+  const [singleMinStock, setSingleMinStock] = useState(2);
+  const [singleExp, setSingleExp] = useState('');
+  const [singleNotes, setSingleNotes] = useState('');
+
+  // State modal edit Alat Satuan
+  const [editingSingle, setEditingSingle] = useState<SingleInstrument | null>(
+    null
+  );
+  const [editSingleCode, setEditSingleCode] = useState('');
+  const [editSingleName, setEditSingleName] = useState('');
+  const [editSingleBrand, setEditSingleBrand] = useState('');
+  const [editSingleCategory, setEditSingleCategory] = useState('');
+  const [editSingleMeasure, setEditSingleMeasure] = useState('Pcs');
+  const [editSingleSterile, setEditSingleSterile] = useState(0);
+  const [editSingleInUse, setEditSingleInUse] = useState(0);
+  const [editSingleDirty, setEditSingleDirty] = useState(0);
+  const [editSingleProcessing, setEditSingleProcessing] = useState(0);
+  const [editSingleMinStock, setEditSingleMinStock] = useState(0);
+  const [editSingleExp, setEditSingleExp] = useState('');
+  const [editSingleNotes, setEditSingleNotes] = useState('');
+
   // State form tambah Set Instrumen (Milik CSSD / Milik Unit)
   const nonCssdUnits = useMemo(
-    () => units.filter((u) => u.isActive && u.category !== 'CSSD'),
+    () => units.filter((u) => u.isActive && !isCssdUnit(u)),
     [units]
   );
 
@@ -168,10 +229,8 @@ export const InventoryPage: React.FC = () => {
   const [setName, setSetName] = useState('');
   const [setCategory, setSetCategory] = useState('Rawat Luka / Tindakan');
   const [setOwnership, setSetOwnership] = useState<SetOwnershipType>('UNIT');
-  const [setOwnerUnitId, setSetOwnerUnitId] = useState<string>(
-    nonCssdUnits[0]?.id ?? 'unit-igd'
-  );
-  const [setCurrentUnitId, setSetCurrentUnitId] = useState<string>('unit-cssd');
+  const [setOwnerUnitId, setSetOwnerUnitId] = useState<string>('');
+  const [setCurrentUnitId, setSetCurrentUnitId] = useState<string>('');
   const [setStatus, setSetStatus] = useState<InstrumentSetStatus>('IN_USE');
   const [setExpiredAt, setSetExpiredAt] = useState('');
   const [draftComponents, setDraftComponents] = useState<DraftComponentRow[]>([
@@ -191,11 +250,30 @@ export const InventoryPage: React.FC = () => {
   const [editSetOwnership, setEditSetOwnership] =
     useState<SetOwnershipType>('CSSD');
   const [editSetOwnerUnitId, setEditSetOwnerUnitId] = useState<string>('');
-  const [editSetCurrentUnitId, setEditSetCurrentUnitId] =
-    useState<string>('unit-cssd');
+  const [editSetCurrentUnitId, setEditSetCurrentUnitId] = useState<string>('');
   const [editSetStatus, setEditSetStatus] =
     useState<InstrumentSetStatus>('STERILE');
   const [editSetExp, setEditSetExp] = useState('');
+
+  // Sinkronkan default unit saat daftar units selesai dimuat dari API
+  useEffect(() => {
+    if (!setOwnerUnitId && nonCssdUnits[0]?.id) {
+      setSetOwnerUnitId(nonCssdUnits[0].id);
+    }
+  }, [setOwnerUnitId, nonCssdUnits]);
+
+  useEffect(() => {
+    if (!setCurrentUnitId && cssdUnitId) {
+      setSetCurrentUnitId(cssdUnitId);
+    }
+  }, [setCurrentUnitId, cssdUnitId]);
+
+  const clearImportPreview = () => {
+    setImportPreviewBmhp(null);
+    setImportPreviewSets(null);
+    setImportPreviewSingles(null);
+    setImportErrors([]);
+  };
 
   // ==========================================
   // HANDLER TAMBAH KATEGORI BARU (SET & BMHP)
@@ -210,9 +288,10 @@ export const InventoryPage: React.FC = () => {
 
     if (!matched) {
       setCustomSetCategories((prev) => [...prev, finalCat]);
-      showToast(`Kategori set "${finalCat}" ditambahkan ke daftar.`);
+      showToast(`Kategori "${finalCat}" ditambahkan ke daftar.`);
     }
     setSetCategory(finalCat);
+    setSingleCategory(finalCat);
     if (editingSet) {
       setEditSetCategory(finalCat);
     }
@@ -287,14 +366,54 @@ export const InventoryPage: React.FC = () => {
   }, [handoverTransactionItems, handoverTransactions]);
 
   // ==========================================
+  // KPI & FILTER ALAT SATUAN (PER MERK)
+  // ==========================================
+  const lowStockSingles = useMemo(
+    () => singleInstruments.filter((s) => s.sterileStock <= s.minStock),
+    [singleInstruments]
+  );
+
+  const inCirculationSingles = useMemo(
+    () =>
+      singleInstruments.filter(
+        (s) => s.inUseStock > 0 || s.dirtyStock > 0 || s.processingStock > 0
+      ),
+    [singleInstruments]
+  );
+
+  const filteredSingles = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return singleInstruments.filter((s) => {
+      if (singleFilter === 'LOW_STOCK' && s.sterileStock > s.minStock) {
+        return false;
+      }
+      if (
+        singleFilter === 'IN_CIRCULATION' &&
+        s.inUseStock === 0 &&
+        s.dirtyStock === 0 &&
+        s.processingStock === 0
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.code.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.brand.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+      );
+    });
+  }, [singleInstruments, singleFilter, search]);
+
+  // ==========================================
   // SEBARAN SET INSTRUMEN PER UNIT
   // ==========================================
   const unitDistribution = useMemo(() => {
     return units
       .filter((u) => u.isActive)
       .map((unit) => {
-        const setsInUnit = instrumentSets.filter(
-          (s) => s.currentUnitId === unit.id
+        const setsInUnit = instrumentSets.filter((s) =>
+          sameId(s.currentUnitId, unit.id)
         );
         const sterileCount = setsInUnit.filter(
           (s) => s.status === 'STERILE'
@@ -314,14 +433,15 @@ export const InventoryPage: React.FC = () => {
   const filteredSets = useMemo(() => {
     const q = search.trim().toLowerCase();
     return instrumentSets.filter((s) => {
-      if (selectedUnitId !== 'ALL' && s.currentUnitId !== selectedUnitId) {
+      if (
+        selectedUnitId !== 'ALL' &&
+        !sameId(s.currentUnitId, selectedUnitId)
+      ) {
         return false;
       }
       if (!q) return true;
-      const unit = units.find((u) => u.id === s.currentUnitId);
-      const ownerUnit = s.ownerUnitId
-        ? units.find((u) => u.id === s.ownerUnitId)
-        : null;
+      const unit = findUnitById(units, s.currentUnitId);
+      const ownerUnit = findUnitById(units, s.ownerUnitId);
       return (
         s.code.toLowerCase().includes(q) ||
         s.name.toLowerCase().includes(q) ||
@@ -345,7 +465,7 @@ export const InventoryPage: React.FC = () => {
       unitMeasure: newMeasure,
       currentStock: newStock,
       minStock: newMinStock,
-      currentUnitId: 'unit-cssd',
+      currentUnitId: cssdUnitId ?? '',
       sterileExpiredAt: newExp || null,
     });
     setNewCode('');
@@ -362,7 +482,7 @@ export const InventoryPage: React.FC = () => {
     setEditBmhpMeasure(b.unitMeasure);
     setEditBmhpStock(b.currentStock);
     setEditBmhpMinStock(b.minStock);
-    setEditBmhpExp(b.sterileExpiredAt ?? '');
+    setEditBmhpExp(toDateInputValue(b.sterileExpiredAt));
   };
 
   const handleSaveEditBmhp = (e: React.FormEvent) => {
@@ -387,6 +507,82 @@ export const InventoryPage: React.FC = () => {
   };
 
   // ==========================================
+  // HANDLER CRUD ALAT SATUAN (PER MERK)
+  // ==========================================
+  const handleAddSingle = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!singleCode.trim() || !singleName.trim() || !singleBrand.trim()) return;
+    addSingleInstrument({
+      code: singleCode,
+      name: singleName,
+      brand: singleBrand,
+      category: singleCategory,
+      unitMeasure: singleMeasure,
+      sterileStock: singleSterileStock,
+      minStock: singleMinStock,
+      sterileExpiredAt: singleExp || null,
+      notes: singleNotes,
+    });
+    setSingleCode('');
+    setSingleName('');
+    setSingleBrand('');
+    setSingleExp('');
+    setSingleNotes('');
+    setShowAddSingle(false);
+  };
+
+  const openEditSingleModal = (s: SingleInstrument) => {
+    setEditingSingle(s);
+    setEditSingleCode(s.code);
+    setEditSingleName(s.name);
+    setEditSingleBrand(s.brand);
+    setEditSingleCategory(s.category);
+    setEditSingleMeasure(s.unitMeasure);
+    setEditSingleSterile(s.sterileStock);
+    setEditSingleInUse(s.inUseStock);
+    setEditSingleDirty(s.dirtyStock);
+    setEditSingleProcessing(s.processingStock);
+    setEditSingleMinStock(s.minStock);
+    setEditSingleExp(toDateInputValue(s.sterileExpiredAt));
+    setEditSingleNotes(s.notes ?? '');
+  };
+
+  const handleSaveEditSingle = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !editingSingle ||
+      !editSingleCode.trim() ||
+      !editSingleName.trim() ||
+      !editSingleBrand.trim()
+    ) {
+      return;
+    }
+    updateSingleInstrument(editingSingle.id, {
+      code: editSingleCode,
+      name: editSingleName,
+      brand: editSingleBrand,
+      category: editSingleCategory,
+      unitMeasure: editSingleMeasure,
+      sterileStock: editSingleSterile,
+      inUseStock: editSingleInUse,
+      dirtyStock: editSingleDirty,
+      processingStock: editSingleProcessing,
+      minStock: editSingleMinStock,
+      sterileExpiredAt: editSingleExp || null,
+      notes: editSingleNotes,
+    });
+    setEditingSingle(null);
+  };
+
+  const handleDeleteSingle = (s: SingleInstrument) => {
+    if (
+      window.confirm(`Hapus alat satuan ${s.code} — ${s.name} (${s.brand})?`)
+    ) {
+      deleteSingleInstrument(s.id);
+    }
+  };
+
+  // ==========================================
   // HANDLER CRUD SET INSTRUMEN
   // ==========================================
   const handleAddSet = (e: React.FormEvent) => {
@@ -400,12 +596,12 @@ export const InventoryPage: React.FC = () => {
 
     const targetOwnerUnitId =
       setOwnership === 'UNIT'
-        ? setOwnerUnitId || nonCssdUnits[0]?.id || 'unit-igd'
+        ? setOwnerUnitId || nonCssdUnits[0]?.id || ''
         : null;
     const targetCurrentUnitId =
       setOwnership === 'UNIT'
-        ? targetOwnerUnitId ?? 'unit-igd'
-        : setCurrentUnitId;
+        ? targetOwnerUnitId ?? ''
+        : setCurrentUnitId || cssdUnitId || '';
 
     addInstrumentSet({
       code: setCode,
@@ -443,12 +639,10 @@ export const InventoryPage: React.FC = () => {
     setEditSetName(s.name);
     setEditSetCategory(s.category);
     setEditSetOwnership(s.ownershipType ?? 'CSSD');
-    setEditSetOwnerUnitId(
-      s.ownerUnitId ?? nonCssdUnits[0]?.id ?? 'unit-igd'
-    );
+    setEditSetOwnerUnitId(s.ownerUnitId ?? nonCssdUnits[0]?.id ?? '');
     setEditSetCurrentUnitId(s.currentUnitId);
     setEditSetStatus(s.status);
-    setEditSetExp(s.sterileExpiredAt ?? '');
+    setEditSetExp(toDateInputValue(s.sterileExpiredAt));
   };
 
   const handleSaveEditSet = (e: React.FormEvent) => {
@@ -458,9 +652,10 @@ export const InventoryPage: React.FC = () => {
       code: editSetCode,
       name: editSetName,
       category: editSetCategory,
-      currentUnitId: editSetCurrentUnitId,
+      currentUnitId: editSetCurrentUnitId || cssdUnitId || '',
       ownershipType: editSetOwnership,
-      ownerUnitId: editSetOwnership === 'UNIT' ? editSetOwnerUnitId : null,
+      ownerUnitId:
+        editSetOwnership === 'UNIT' ? editSetOwnerUnitId || null : null,
       status: editSetStatus,
       sterileExpiredAt: editSetExp || null,
     });
@@ -478,115 +673,127 @@ export const InventoryPage: React.FC = () => {
   };
 
   // ==========================================
-  // CSV EXPORT & IMPORT (BMHP & SET)
+  // EXCEL TEMPLATE, EXPORT & IMPORT
   // ==========================================
-  const handleExportCsv = () => {
+  const handleDownloadTemplate = () => {
     if (activeTab === 'bmhp') {
-      downloadCsvFile(
-        'export_stok_bmhp_cssd.csv',
-        [
-          'code',
-          'name',
-          'category',
-          'unitMeasure',
-          'currentStock',
-          'minStock',
-          'currentUnitCode',
-          'sterileExpiredAt',
-          'isActive',
-        ],
-        bmhpItems.map((b) => {
-          const u = units.find((x) => x.id === b.currentUnitId);
-          return [
-            b.code,
-            b.name,
-            b.category,
-            b.unitMeasure,
-            b.currentStock,
-            b.minStock,
-            u?.code ?? 'CSSD',
-            b.sterileExpiredAt ?? '',
-            b.isActive,
-          ];
-        })
-      );
-      showToast('Export CSV Stok BMHP berhasil diunduh.', 'info');
+      downloadBmhpExcelTemplate(units);
+      showToast('Template Excel BMHP (.xlsx) berhasil diunduh.', 'info');
+    } else if (activeTab === 'single_instruments') {
+      downloadSingleInstrumentsExcelTemplate();
+      showToast('Template Excel Alat Satuan (.xlsx) berhasil diunduh.', 'info');
     } else {
-      const exportRows: (string | number)[][] = [];
-      for (const s of instrumentSets) {
-        const u = units.find((x) => x.id === s.currentUnitId);
-        const comps = setComponents.filter((c) => c.instrumentSetId === s.id);
-        for (const c of comps) {
-          exportRows.push([
-            s.code,
-            s.name,
-            s.category,
-            u?.code ?? 'CSSD',
-            s.status,
-            s.sterileExpiredAt ?? '',
-            c.itemCode,
-            c.itemName,
-            c.expectedQty,
-            c.unitMeasure,
+      downloadInstrumentSetExcelTemplate(units);
+      showToast(
+        'Template Excel Master Set & Kepemilikan (.xlsx) berhasil diunduh.',
+        'info'
+      );
+    }
+  };
+
+  const handleExportExcel = () => {
+    if (activeTab === 'bmhp') {
+      exportBmhpToExcel(bmhpItems, units);
+      showToast('Export Excel Stok BMHP (.xlsx) berhasil diunduh.', 'info');
+    } else if (activeTab === 'single_instruments') {
+      exportSingleInstrumentsToExcel(singleInstruments);
+      showToast('Export Excel Alat Satuan (.xlsx) berhasil diunduh.', 'info');
+    } else {
+      exportInstrumentSetsToExcel(instrumentSets, setComponents, units);
+      showToast(
+        'Export Excel Master Set & Komponen (.xlsx) berhasil diunduh.',
+        'info'
+      );
+    }
+  };
+
+  const handleExcelFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      clearImportPreview();
+      if (activeTab === 'bmhp') {
+        const rows = await parseBmhpExcelFile(file);
+        setImportPreviewBmhp(rows);
+        if (rows.length === 0) {
+          setImportErrors([
+            'Tidak ada baris valid yang terbaca. Pastikan header kolom sesuai Template Excel BMHP.',
+          ]);
+        }
+      } else if (activeTab === 'single_instruments') {
+        const rows = await parseSingleInstrumentsExcelFile(file);
+        setImportPreviewSingles(rows);
+        if (rows.length === 0) {
+          setImportErrors([
+            'Tidak ada baris valid yang terbaca. Pastikan kolom code, name, dan brand terisi sesuai Template Excel Alat Satuan.',
+          ]);
+        }
+      } else {
+        const rows = await parseInstrumentSetExcelFile(file);
+        setImportPreviewSets(rows);
+        if (rows.length === 0) {
+          setImportErrors([
+            'Tidak ada baris valid yang terbaca. Pastikan header kolom sesuai Template Excel Master Set.',
           ]);
         }
       }
-      downloadCsvFile(
-        'export_set_instrumen_cssd.csv',
-        [
-          'setCode',
-          'setName',
-          'setCategory',
-          'currentUnitCode',
-          'status',
-          'sterileExpiredAt',
-          'componentItemCode',
-          'componentItemName',
-          'expectedQty',
-          'unitMeasure',
-        ],
-        exportRows
-      );
-      showToast('Export CSV Set Instrumen berhasil diunduh.', 'info');
+    } catch (err) {
+      clearImportPreview();
+      setImportErrors([
+        err instanceof Error
+          ? err.message
+          : 'Gagal membaca file Excel. Pastikan format file adalah .xlsx atau .xls.',
+      ]);
     }
   };
 
-  const handleCsvFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result ?? '');
-      if (activeTab === 'bmhp') {
-        const res = parseBmhpCsv(text);
-        setImportPreviewBmhp(res.validRows);
-        setImportPreviewSets(null);
-        setImportErrors(res.errors);
-      } else {
-        const res = parseSetsCsv(text);
-        setImportPreviewSets(res.validRows);
-        setImportPreviewBmhp(null);
-        setImportErrors(res.errors);
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
-  const confirmImport = () => {
-    if (importPreviewBmhp) {
-      importBmhpItems(importPreviewBmhp);
-    } else if (importPreviewSets) {
-      importInstrumentSetsWithComponents(importPreviewSets);
-    }
-    setImportPreviewBmhp(null);
-    setImportPreviewSets(null);
+  const confirmImport = async () => {
+    if (isImporting) return;
+    setIsImporting(true);
     setImportErrors([]);
+
+    try {
+      if (importPreviewBmhp && importPreviewBmhp.length > 0) {
+        const res = await cssdApi.importBmhpItems(importPreviewBmhp);
+        await refreshFromServer();
+        showToast(res.message, 'success');
+        setImportPreviewBmhp(null);
+      } else if (importPreviewSingles && importPreviewSingles.length > 0) {
+        const res = await cssdApi.importSingleInstruments(importPreviewSingles);
+        await refreshFromServer();
+        showToast(res.message, 'success');
+        setImportPreviewSingles(null);
+      } else if (importPreviewSets && importPreviewSets.length > 0) {
+        const res = await cssdApi.importInstrumentSets(importPreviewSets);
+        await refreshFromServer();
+        showToast(
+          res.message,
+          res.skippedRows.length > 0 ? 'warning' : 'success'
+        );
+        setImportPreviewSets(null);
+        if (res.skippedRows.length > 0) {
+          setImportErrors(res.skippedRows);
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengimpor data ke server Laravel.';
+      setImportErrors([msg]);
+      showToast(msg, 'error');
+    } finally {
+      setIsImporting(false);
+    }
   };
 
   return (
     <div className="space-y-5">
-      {/* Toolbar Tab, CSV & Tombol Tambah */}
+      {/* Toolbar Tab, Excel & Tombol Tambah */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-2">
           <button
@@ -594,6 +801,7 @@ export const InventoryPage: React.FC = () => {
             onClick={() => {
               setActiveTab('bmhp');
               setSearch('');
+              clearImportPreview();
             }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'bmhp'
@@ -602,7 +810,7 @@ export const InventoryPage: React.FC = () => {
             }`}
           >
             <Syringe className="h-4 w-4" />
-            Stok & Histori BMHP ({bmhpItems.length})
+            Stok &amp; Histori BMHP ({bmhpItems.length})
           </button>
 
           <button
@@ -610,6 +818,7 @@ export const InventoryPage: React.FC = () => {
             onClick={() => {
               setActiveTab('sets_distribution');
               setSearch('');
+              clearImportPreview();
             }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
               activeTab === 'sets_distribution'
@@ -618,31 +827,44 @@ export const InventoryPage: React.FC = () => {
             }`}
           >
             <Building2 className="h-4 w-4" />
-            Sebaran & Master Set ({instrumentSets.length})
+            Sebaran &amp; Master Set ({instrumentSets.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('single_instruments');
+              setSearch('');
+              clearImportPreview();
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              activeTab === 'single_instruments'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Wrench className="h-4 w-4" />
+            Alat Satuan ({singleInstruments.length})
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              activeTab === 'bmhp'
-                ? downloadBmhpTemplate()
-                : downloadSetsTemplate()
-            }
+            onClick={handleDownloadTemplate}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
           >
             <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
-            Template CSV
+            Template Excel
           </button>
 
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={handleExportExcel}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
           >
             <Download className="h-3.5 w-3.5 text-blue-600" />
-            Export
+            Export Excel
           </button>
 
           <button
@@ -651,13 +873,13 @@ export const InventoryPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-100"
           >
             <Upload className="h-3.5 w-3.5" />
-            Import
+            Import Excel
           </button>
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
-            onChange={handleCsvFileChange}
+            accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+            onChange={handleExcelFileChange}
             className="hidden"
           />
 
@@ -669,6 +891,15 @@ export const InventoryPage: React.FC = () => {
             >
               <Plus className="h-3.5 w-3.5" />
               {showAddBmhp ? 'Tutup Form' : 'Tambah BMHP'}
+            </button>
+          ) : activeTab === 'single_instruments' ? (
+            <button
+              type="button"
+              onClick={() => setShowAddSingle((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-700"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {showAddSingle ? 'Tutup Form' : 'Tambah Alat Satuan'}
             </button>
           ) : (
             <button
@@ -683,40 +914,48 @@ export const InventoryPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Preview Import CSV */}
-      {(importPreviewBmhp || importPreviewSets || importErrors.length > 0) && (
+      {/* Preview Import Excel */}
+      {(importPreviewBmhp ||
+        importPreviewSets ||
+        importPreviewSingles ||
+        importErrors.length > 0) && (
         <div className="space-y-2 rounded-xl border border-cyan-200 bg-cyan-50/50 p-4 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <strong className="text-slate-900">
-              Preview Import CSV:{' '}
+              Preview Import Excel:{' '}
               {importPreviewBmhp
-                ? `${importPreviewBmhp.length} item BMHP siap masuk`
-                : importPreviewSets
-                  ? `${importPreviewSets.length} baris komponen set siap masuk`
-                  : '0 baris valid'}
+                ? `${importPreviewBmhp.length} item BMHP siap disimpan ke database`
+                : importPreviewSingles
+                  ? `${importPreviewSingles.length} alat satuan siap disimpan ke database`
+                  : importPreviewSets
+                    ? `${importPreviewSets.length} baris master set & komponen siap disimpan ke database`
+                    : 'Catatan Import'}
             </strong>
             <div className="flex gap-2">
+              {(importPreviewBmhp ||
+                importPreviewSets ||
+                importPreviewSingles) && (
+                <button
+                  type="button"
+                  onClick={confirmImport}
+                  disabled={
+                    isImporting ||
+                    ((importPreviewBmhp?.length ?? 0) === 0 &&
+                      (importPreviewSets?.length ?? 0) === 0 &&
+                      (importPreviewSingles?.length ?? 0) === 0)
+                  }
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:bg-slate-300"
+                >
+                  {isImporting ? 'Menyimpan...' : 'Simpan Import ke Server'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={confirmImport}
-                disabled={
-                  (importPreviewBmhp?.length ?? 0) === 0 &&
-                  (importPreviewSets?.length ?? 0) === 0
-                }
-                className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:bg-slate-300"
-              >
-                Simpan Import
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setImportPreviewBmhp(null);
-                  setImportPreviewSets(null);
-                  setImportErrors([]);
-                }}
+                disabled={isImporting}
+                onClick={clearImportPreview}
                 className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700"
               >
-                Batal
+                Tutup
               </button>
             </div>
           </div>
@@ -870,7 +1109,6 @@ export const InventoryPage: React.FC = () => {
                 />
               </div>
 
-              {/* Baris Tambah Kategori BMHP Baru Langsung */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-cyan-200/70 pt-2.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
@@ -1026,7 +1264,7 @@ export const InventoryPage: React.FC = () => {
               <div className="divide-y divide-slate-100">
                 {bmhpHistory.map(({ item, trx }) => {
                   if (!trx) return null;
-                  const toUnit = units.find((u) => u.id === trx.toUnitId);
+                  const toUnit = findUnitById(units, trx.toUnitId);
                   return (
                     <div
                       key={item.id}
@@ -1076,7 +1314,6 @@ export const InventoryPage: React.FC = () => {
                   Tambah Master Set Instrumen Baru (Milik CSSD atau Milik Unit)
                 </span>
 
-                {/* Input Tambah Kategori Set Baru Langsung */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <FolderPlus className="h-3.5 w-3.5 text-cyan-700" />
                   <input
@@ -1340,7 +1577,7 @@ export const InventoryPage: React.FC = () => {
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             {unitDistribution.map(({ unit, total, sterileCount, issueCount }) => {
-              const isSelected = selectedUnitId === unit.id;
+              const isSelected = sameId(selectedUnitId, unit.id);
               return (
                 <button
                   key={unit.id}
@@ -1434,13 +1671,11 @@ export const InventoryPage: React.FC = () => {
                     </tr>
                   ) : (
                     filteredSets.map((s) => {
-                      const unit = units.find((u) => u.id === s.currentUnitId);
-                      const ownerUnit = s.ownerUnitId
-                        ? units.find((u) => u.id === s.ownerUnitId)
-                        : null;
+                      const unit = findUnitById(units, s.currentUnitId);
+                      const ownerUnit = findUnitById(units, s.ownerUnitId);
                       const isUnitOwned = s.ownershipType === 'UNIT';
-                      const comps = setComponents.filter(
-                        (c) => c.instrumentSetId === s.id
+                      const comps = setComponents.filter((c) =>
+                        sameId(c.instrumentSetId, s.id)
                       );
                       const totalQty = comps.reduce(
                         (sum, c) => sum + c.expectedQty,
@@ -1502,6 +1737,349 @@ export const InventoryPage: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleDeleteSet(s)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Hapus
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================== */}
+      {/* TAB 3: ALAT SATUAN / INSTRUMEN LEPAS (MERK)*/}
+      {/* ========================================== */}
+      {activeTab === 'single_instruments' && (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <button
+              type="button"
+              onClick={() => setSingleFilter('ALL')}
+              className={`rounded-xl border p-4 text-left transition ${
+                singleFilter === 'ALL'
+                  ? 'border-cyan-400 bg-cyan-50 ring-1 ring-cyan-300'
+                  : 'border-slate-200 bg-white hover:border-cyan-300'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                <span>Total Jenis Alat Satuan</span>
+                <Wrench className="h-4 w-4 text-cyan-600" />
+              </div>
+              <div className="mt-2 text-2xl font-bold text-slate-900">
+                {singleInstruments.length}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                Dibedakan berdasarkan kode &amp; merk alat
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setSingleFilter(
+                  singleFilter === 'LOW_STOCK' ? 'ALL' : 'LOW_STOCK'
+                )
+              }
+              className={`rounded-xl border p-4 text-left transition ${
+                singleFilter === 'LOW_STOCK'
+                  ? 'border-rose-400 bg-rose-50 ring-1 ring-rose-300'
+                  : 'border-slate-200 bg-white hover:border-rose-300'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                <span>Stok Steril Menipis (&le; Min)</span>
+                <AlertTriangle className="h-4 w-4 text-rose-600" />
+              </div>
+              <div className="mt-2 text-2xl font-bold text-rose-700">
+                {lowStockSingles.length}
+              </div>
+              <div className="mt-0.5 text-[11px] text-rose-600">
+                Segera sterilkan atau tambah stok
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setSingleFilter(
+                  singleFilter === 'IN_CIRCULATION' ? 'ALL' : 'IN_CIRCULATION'
+                )
+              }
+              className={`rounded-xl border p-4 text-left transition ${
+                singleFilter === 'IN_CIRCULATION'
+                  ? 'border-blue-400 bg-blue-50 ring-1 ring-blue-300'
+                  : 'border-slate-200 bg-white hover:border-blue-300'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+                <span>Sedang Dipakai / Kotor / Proses</span>
+                <History className="h-4 w-4 text-blue-600" />
+              </div>
+              <div className="mt-2 text-2xl font-bold text-blue-700">
+                {inCirculationSingles.length}
+              </div>
+              <div className="mt-0.5 text-[11px] text-blue-700">
+                Alat satuan aktif dalam sirkulasi
+              </div>
+            </button>
+          </div>
+
+          {showAddSingle && (
+            <form
+              onSubmit={handleAddSingle}
+              className="space-y-3 rounded-xl border border-cyan-200 bg-cyan-50/30 p-4"
+            >
+              <div className="text-xs font-bold text-slate-800">
+                Tambah Master Alat Satuan / Instrumen Lepas (Dibedakan per Merk)
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Kode Alat (Per Merk) *
+                  </label>
+                  <input
+                    value={singleCode}
+                    onChange={(e) => setSingleCode(e.target.value)}
+                    placeholder="Misal: SAT-GNT-AES"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Nama Alat Satuan *
+                  </label>
+                  <input
+                    value={singleName}
+                    onChange={(e) => setSingleName(e.target.value)}
+                    placeholder="Misal: Gunting Metzenbaum 18cm"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Merk Alat *
+                  </label>
+                  <input
+                    value={singleBrand}
+                    onChange={(e) => setSingleBrand(e.target.value)}
+                    placeholder="Misal: Aesculap / Marwa / Renz"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Kategori
+                  </label>
+                  <select
+                    value={singleCategory}
+                    onChange={(e) => setSingleCategory(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium"
+                  >
+                    {setCategoryOptions.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Satuan
+                  </label>
+                  <input
+                    value={singleMeasure}
+                    onChange={(e) => setSingleMeasure(e.target.value)}
+                    placeholder="Pcs"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Stok Steril Awal *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={singleSterileStock}
+                    onChange={(e) =>
+                      setSingleSterileStock(Number(e.target.value))
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Batas Minimum Stok
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={singleMinStock}
+                    onChange={(e) => setSingleMinStock(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    Masa Steril (Opsional)
+                  </label>
+                  <input
+                    type="date"
+                    value={singleExp}
+                    onChange={(e) => setSingleExp(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-cyan-200/70 pt-2.5">
+                <input
+                  value={singleNotes}
+                  onChange={(e) => setSingleNotes(e.target.value)}
+                  placeholder="Catatan tambahan (opsional)..."
+                  className="min-w-[240px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Simpan Alat Satuan
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="relative max-w-sm">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari kode, nama alat, merk, atau kategori..."
+              className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+            <div className="border-b border-slate-200 px-4 py-3 text-sm font-bold text-slate-800">
+              Daftar Master Alat Satuan / Instrumen Lepas ({filteredSingles.length})
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 uppercase text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3">Kode / Nama Alat &amp; Merk</th>
+                    <th className="px-4 py-3">Kategori</th>
+                    <th className="px-4 py-3">Stok Steril Siap</th>
+                    <th className="px-4 py-3">Sirkulasi (Unit / Kotor / Proses)</th>
+                    <th className="px-4 py-3">Masa Steril</th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredSingles.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="px-4 py-8 text-center text-slate-400"
+                      >
+                        Belum ada data alat satuan. Klik &ldquo;Tambah Alat Satuan&rdquo; atau &ldquo;Import Excel&rdquo;.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredSingles.map((s) => {
+                      const isLow = s.sterileStock <= s.minStock;
+                      return (
+                        <tr key={s.id} className="hover:bg-slate-50">
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-bold text-slate-800">
+                                {s.code}
+                              </span>
+                              <CssdBadge label={s.brand} tone="blue" />
+                            </div>
+                            <div className="font-medium text-slate-900">
+                              {s.name}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-slate-600">
+                            {s.category}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`font-bold ${
+                                isLow ? 'text-rose-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {s.sterileStock} {s.unitMeasure}
+                            </span>
+                            <div className="text-[10px] text-slate-500">
+                              Min: {s.minStock} {s.unitMeasure}
+                            </div>
+                            {isLow && (
+                              <div className="mt-0.5">
+                                <CssdBadge label="Stok Menipis" tone="rose" />
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap gap-1 text-[11px]">
+                              <span className="rounded bg-blue-50 px-1.5 py-0.5 font-semibold text-blue-700">
+                                Unit: {s.inUseStock}
+                              </span>
+                              <span className="rounded bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-700">
+                                Kotor: {s.dirtyStock}
+                              </span>
+                              <span className="rounded bg-purple-50 px-1.5 py-0.5 font-semibold text-purple-700">
+                                Proses: {s.processingStock}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              Total Aset: <strong>{s.totalStock}</strong>{' '}
+                              {s.unitMeasure}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <ExpiryBadge expiredAt={s.sterileExpiredAt} />
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateSingleInstrumentStock(
+                                    s.id,
+                                    s.sterileStock + 1
+                                  )
+                                }
+                                className="rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+                                title="Tambah 1 stok steril cepat"
+                              >
+                                +1
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditSingleModal(s)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                              >
+                                <Pencil className="h-3 w-3 text-blue-600" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSingle(s)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
                               >
                                 <Trash2 className="h-3 w-3" />
@@ -1632,6 +2210,194 @@ export const InventoryPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setEditingBmhp(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Simpan Perubahan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ========================================== */}
+      {/* MODAL EDIT ALAT SATUAN (PER MERK)          */}
+      {/* ========================================== */}
+      {editingSingle && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={handleSaveEditSingle}
+            className="w-full max-w-lg space-y-4 rounded-2xl bg-white p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="text-sm font-bold text-slate-900">
+                Edit Alat Satuan ({editingSingle.code})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingSingle(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Kode Alat *
+                </label>
+                <input
+                  value={editSingleCode}
+                  onChange={(e) => setEditSingleCode(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Merk Alat *
+                </label>
+                <input
+                  value={editSingleBrand}
+                  onChange={(e) => setEditSingleBrand(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  required
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Nama Alat *
+                </label>
+                <input
+                  value={editSingleName}
+                  onChange={(e) => setEditSingleName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Kategori
+                </label>
+                <select
+                  value={editSingleCategory}
+                  onChange={(e) => setEditSingleCategory(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium"
+                >
+                  {setCategoryOptions.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Satuan
+                </label>
+                <input
+                  value={editSingleMeasure}
+                  onChange={(e) => setEditSingleMeasure(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-emerald-700">
+                  Stok Steril Siap
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editSingleSterile}
+                  onChange={(e) => setEditSingleSterile(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-blue-700">
+                  Dipakai di Unit
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editSingleInUse}
+                  onChange={(e) => setEditSingleInUse(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-amber-700">
+                  Stok Kotor (CSSD)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editSingleDirty}
+                  onChange={(e) => setEditSingleDirty(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-purple-700">
+                  Sedang Diproses
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editSingleProcessing}
+                  onChange={(e) =>
+                    setEditSingleProcessing(Number(e.target.value))
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Batas Minimum Stok
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editSingleMinStock}
+                  onChange={(e) =>
+                    setEditSingleMinStock(Number(e.target.value))
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Masa Steril
+                </label>
+                <input
+                  type="date"
+                  value={editSingleExp}
+                  onChange={(e) => setEditSingleExp(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Catatan
+                </label>
+                <input
+                  value={editSingleNotes}
+                  onChange={(e) => setEditSingleNotes(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
+              <button
+                type="button"
+                onClick={() => setEditingSingle(null)}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
               >
                 Batal

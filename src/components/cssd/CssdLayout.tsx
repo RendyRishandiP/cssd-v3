@@ -11,12 +11,14 @@ import {
   FileBarChart2,
   Flame,
   LayoutDashboard,
-  RotateCcw,
+  LogOut,
+  RefreshCw,
   UserCircle2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import { useAuthStore } from '../../store/useAuthStore';
 import { useCssdStore } from '../../store/useCssdStore';
 import type { UserRole } from '../../types/cssd';
 import { RoleBadge } from './CssdBadges';
@@ -123,28 +125,22 @@ function playNotificationDing() {
         .webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
 
-    const playTone = (freq: number, startOffset: number, duration: number) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
-      gain.gain.setValueAtTime(0.1, ctx.currentTime + startOffset);
-      gain.gain.exponentialRampToValueAtTime(
-        0.001,
-        ctx.currentTime + startOffset + duration
-      );
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(ctx.currentTime + startOffset);
-      osc.stop(ctx.currentTime + startOffset + duration);
-    };
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1174.66, ctx.currentTime + 0.12);
 
-    // Nada 1 (Ding) lalu Nada 2 (Dong)
-    playTone(784, 0, 0.25);     // G5
-    playTone(1046.5, 0.18, 0.4); // C6
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.36);
   } catch {
-    // Abaikan jika browser membatasi autoplay
+    // Abaikan jika browser membatasi autoplay audio sebelum interaksi
   }
 }
 
@@ -159,18 +155,20 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
   onSelectMenu,
   children,
 }) => {
+  const { authUser, syncFromServer, logout } = useAuthStore();
   const {
     users,
     units,
     currentUserId,
     handoverTransactions,
     handoverTransactionItems,
-    switchUser,
-    resetDummyData,
+    showToast,
   } = useCssdStore();
 
   const [notifOpen, setNotifOpen] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [readIdsByUser, setReadIdsByUser] = useState<Record<string, string[]>>(
     {}
   );
@@ -179,7 +177,8 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<Record<string, Set<string>>>({});
 
-  const currentUser = users.find((u) => u.id === currentUserId) ?? users[0];
+  const currentUser =
+    authUser ?? users.find((u) => u.id === currentUserId) ?? users[0];
   const isCssd = currentUser?.role === 'CSSD' || currentUser?.role === 'ADMIN';
   const currentUnit = currentUser?.unitId
     ? units.find((u) => u.id === currentUser.unitId)
@@ -399,13 +398,27 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
     onSelectMenu(notif.targetMenu);
   };
 
-  const handleSwitchUser = (nextUserId: string) => {
-    const nextUser = users.find((u) => u.id === nextUserId);
-    if (!nextUser) return;
+  const handleManualSync = async () => {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    try {
+      await syncFromServer(false);
+      showToast('Data berhasil disinkronkan dengan server.', 'info');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
     setNotifOpen(false);
     setPopupToast(null);
-    switchUser(nextUserId);
-    onSelectMenu(getDefaultMenuForRole(nextUser.role));
+    try {
+      await logout();
+    } finally {
+      setIsLoggingOut(false);
+    }
   };
 
   return (
@@ -420,12 +433,12 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
                 CSSD Tracker
               </div>
               <div className="truncate text-[11px] text-blue-200/80">
-                Sistem Serah-Terima & Sterilisasi Instrumen
+                Sistem Serah-Terima &amp; Sterilisasi Instrumen
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {/* Lonceng Notifikasi + Dropdown */}
             <div ref={dropdownRef} className="relative">
               <button
@@ -537,50 +550,38 @@ export const CssdLayout: React.FC<CssdLayoutProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2 rounded-lg border border-blue-800 bg-[#153B8A] px-2.5 py-1.5">
+            {/* Info Petugas Login */}
+            <div className="hidden items-center gap-2 rounded-lg border border-blue-800 bg-[#153B8A] px-3 py-1.5 sm:flex">
               <UserCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
-              <span className="hidden text-xs text-blue-200 sm:inline">
-                Uji Akun:
-              </span>
-              <select
-                value={currentUser?.id ?? ''}
-                onChange={(e) => handleSwitchUser(e.target.value)}
-                aria-label="Pilih akun untuk simulasi role"
-                className="max-w-[220px] bg-transparent text-xs font-semibold text-white focus:outline-none sm:max-w-none"
-              >
-                {users
-                  .filter((u) => u.isActive)
-                  .map((u) => {
-                    const unit = u.unitId
-                      ? units.find((un) => un.id === u.unitId)
-                      : null;
-                    return (
-                      <option
-                        key={u.id}
-                        value={u.id}
-                        className="bg-[#0F2C69] text-white"
-                      >
-                        [{u.role}] {u.fullName}
-                        {unit ? ` (${unit.code})` : ''}
-                      </option>
-                    );
-                  })}
-              </select>
+              <div className="max-w-[180px] truncate text-xs font-semibold text-white">
+                {currentUser?.fullName ?? '-'}
+                {currentUnit ? ` (${currentUnit.code})` : ''}
+              </div>
             </div>
 
+            {/* Tombol Sinkronisasi Server */}
             <button
               type="button"
-              onClick={() => {
-                resetDummyData();
-                setReadIdsByUser({});
-                seenIdsRef.current = {};
-                setPopupToast(null);
-                onSelectMenu('cssd_dashboard');
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-800 bg-[#153B8A] px-3 py-1.5 text-xs font-medium text-blue-100 transition hover:bg-[#1C49A8]"
+              onClick={handleManualSync}
+              disabled={isSyncing}
+              title="Sinkronkan data terbaru dari server"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-800 bg-[#153B8A] px-3 py-1.5 text-xs font-medium text-blue-100 transition hover:bg-[#1C49A8] disabled:opacity-60"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset Data
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`}
+              />
+              <span className="hidden sm:inline">Sinkronkan</span>
+            </button>
+
+            {/* Tombol Keluar (Logout) */}
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={isLoggingOut}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-600/90 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-600 disabled:opacity-60"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>{isLoggingOut ? 'Keluar...' : 'Keluar'}</span>
             </button>
           </div>
         </div>

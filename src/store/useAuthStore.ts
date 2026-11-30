@@ -5,6 +5,7 @@ import {
   ApiError,
   cssdApi,
   getStoredToken,
+  registerUnauthorizedHandler,
   setStoredToken,
 } from '../lib/cssdApi';
 import type { User } from '../types/cssd';
@@ -17,6 +18,7 @@ interface AuthState {
   isLoggingIn: boolean;
   loginError: string | null;
 
+  clearLoginError: () => void;
   restoreSession: () => Promise<void>;
   login: (username: string, password: string) => Promise<boolean>;
   logout: () => Promise<void>;
@@ -25,7 +27,7 @@ interface AuthState {
 
 function hydrateCssdStore(data: Awaited<ReturnType<typeof cssdApi.bootstrap>>) {
   useCssdStore.setState({
-    currentUserId: data.currentUser.id,
+    currentUserId: String(data.currentUser.id),
     units: data.units,
     users: data.users,
     instrumentSets: data.instrumentSets,
@@ -36,95 +38,152 @@ function hydrateCssdStore(data: Awaited<ReturnType<typeof cssdApi.bootstrap>>) {
   });
 }
 
-export const useAuthStore = create<AuthState>((set, get) => ({
-  token: getStoredToken(),
-  authUser: null,
-  isCheckingSession: Boolean(getStoredToken()),
-  isLoggingIn: false,
-  loginError: null,
+function clearCssdStore() {
+  useCssdStore.setState({
+    currentUserId: '',
+    units: [],
+    users: [],
+    instrumentSets: [],
+    setComponents: [],
+    bmhpItems: [],
+    handoverTransactions: [],
+    handoverTransactionItems: [],
+  });
+}
 
-  restoreSession: async () => {
-    const token = getStoredToken();
-    if (!token) {
-      set({ token: null, authUser: null, isCheckingSession: false });
-      return;
-    }
+export const useAuthStore = create<AuthState>((set, get) => {
+  // Daftarkan handler global jika token ditolak (401) atau akun dinonaktifkan (403 sesi)
+  registerUnauthorizedHandler((reasonMessage) => {
+    setStoredToken(null);
+    clearCssdStore();
+    set({
+      token: null,
+      authUser: null,
+      isCheckingSession: false,
+      isLoggingIn: false,
+      loginError: reasonMessage,
+    });
+  });
 
-    set({ isCheckingSession: true });
-    try {
-      const data = await cssdApi.bootstrap();
-      hydrateCssdStore(data);
-      set({
-        token,
-        authUser: data.currentUser,
-        isCheckingSession: false,
-        loginError: null,
-      });
-    } catch {
-      setStoredToken(null);
-      set({
-        token: null,
-        authUser: null,
-        isCheckingSession: false,
-      });
-    }
-  },
+  return {
+    token: getStoredToken(),
+    authUser: null,
+    isCheckingSession: Boolean(getStoredToken()),
+    isLoggingIn: false,
+    loginError: null,
 
-  login: async (username, password) => {
-    set({ isLoggingIn: true, loginError: null });
-    try {
-      const res = await cssdApi.login(username, password);
-      setStoredToken(res.token);
-      const bootstrap = await cssdApi.bootstrap();
-      hydrateCssdStore(bootstrap);
-      set({
-        token: res.token,
-        authUser: bootstrap.currentUser,
-        isLoggingIn: false,
-        loginError: null,
-      });
-      useCssdStore
-        .getState()
-        .showToast(`Selamat datang, ${bootstrap.currentUser.fullName}!`, 'success');
-      return true;
-    } catch (err) {
-      const message =
-        err instanceof ApiError
-          ? err.message
-          : 'Tidak dapat terhubung ke server API Laravel (pastikan php artisan serve menyala).';
-      set({ isLoggingIn: false, loginError: message });
-      return false;
-    }
-  },
-
-  logout: async () => {
-    try {
-      if (get().token) {
-        await cssdApi.logout();
+    clearLoginError: () => {
+      if (get().loginError) {
+        set({ loginError: null });
       }
-    } catch {
-      // Abaikan error network saat logout lokal
-    } finally {
-      setStoredToken(null);
-      set({ token: null, authUser: null, loginError: null });
-    }
-  },
+    },
 
-  syncFromServer: async (silent = true) => {
-    if (!get().token) return;
-    try {
-      const data = await cssdApi.bootstrap();
-      hydrateCssdStore(data);
-      set({ authUser: data.currentUser });
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+    restoreSession: async () => {
+      const token = getStoredToken();
+      if (!token) {
+        clearCssdStore();
+        set({ token: null, authUser: null, isCheckingSession: false });
+        return;
+      }
+
+      set({ isCheckingSession: true });
+      try {
+        const data = await cssdApi.bootstrap();
+        hydrateCssdStore(data);
+        set({
+          token,
+          authUser: data.currentUser,
+          isCheckingSession: false,
+          loginError: null,
+        });
+      } catch (err) {
         setStoredToken(null);
-        set({ token: null, authUser: null });
-      } else if (!silent) {
+        clearCssdStore();
+        set({
+          token: null,
+          authUser: null,
+          isCheckingSession: false,
+          loginError:
+            err instanceof ApiError &&
+            (err.status === 401 || err.status === 403)
+              ? err.message
+              : null,
+        });
+      }
+    },
+
+    login: async (username, password) => {
+      if (get().isLoggingIn) return false;
+
+      set({ isLoggingIn: true, loginError: null });
+      try {
+        const res = await cssdApi.login(username.trim(), password);
+        setStoredToken(res.token);
+        const bootstrap = await cssdApi.bootstrap();
+        hydrateCssdStore(bootstrap);
+        set({
+          token: res.token,
+          authUser: bootstrap.currentUser,
+          isLoggingIn: false,
+          loginError: null,
+        });
         useCssdStore
           .getState()
-          .showToast('Gagal menyinkronkan data dari server.', 'warning');
+          .showToast(
+            `Selamat datang, ${bootstrap.currentUser.fullName}!`,
+            'success'
+          );
+        return true;
+      } catch (err) {
+        setStoredToken(null);
+        clearCssdStore();
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : 'Tidak dapat terhubung ke server API CSSD. Periksa koneksi jaringan rumah sakit.';
+        set({
+          token: null,
+          authUser: null,
+          isLoggingIn: false,
+          loginError: message,
+        });
+        return false;
       }
-    }
-  },
-}));
+    },
+
+    logout: async () => {
+      try {
+        if (get().token) {
+          await cssdApi.logout();
+        }
+      } catch {
+        // Tetap lanjutkan pembersihan sesi lokal meski jaringan terputus
+      } finally {
+        setStoredToken(null);
+        clearCssdStore();
+        set({ token: null, authUser: null, loginError: null });
+      }
+    },
+
+    syncFromServer: async (silent = true) => {
+      if (!get().token) return;
+      try {
+        const data = await cssdApi.bootstrap();
+        hydrateCssdStore(data);
+        set({ authUser: data.currentUser });
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          return; // Sudah ditangani oleh unauthorizedListener
+        }
+        if (!silent) {
+          useCssdStore
+            .getState()
+            .showToast('Gagal menyinkronkan data dari server.', 'warning');
+        }
+      }
+    },
+  };
+});

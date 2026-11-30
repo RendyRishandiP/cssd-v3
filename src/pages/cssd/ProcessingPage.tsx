@@ -9,6 +9,7 @@ import {
   Flame,
   Search,
   Sparkles,
+  Wrench,
 } from 'lucide-react';
 import {
   CssdBadge,
@@ -17,6 +18,7 @@ import {
 } from '../../components/cssd/CssdBadges';
 import { SetDetailDrawer } from '../../components/cssd/SetDetailDrawer';
 import { useCssdStore } from '../../store/useCssdStore';
+import { findCssdUnitId, sameId } from '../../utils/cssdHelpers';
 
 type ProcessFilter = 'QUEUE' | 'DIRTY' | 'IN_PROCESSING' | 'STERILE';
 
@@ -27,7 +29,14 @@ function getDefaultExpiryDate(daysAhead = 30): string {
 }
 
 export const ProcessingPage: React.FC = () => {
-  const { instrumentSets, setComponents, updateSetStatus } = useCssdStore();
+  const {
+    units,
+    instrumentSets,
+    setComponents,
+    singleInstruments,
+    updateSetStatus,
+    processSingleInstrumentStage,
+  } = useCssdStore();
 
   const [filter, setFilter] = useState<ProcessFilter>('QUEUE');
   const [search, setSearch] = useState('');
@@ -36,11 +45,18 @@ export const ProcessingPage: React.FC = () => {
   );
   const [drawerSetId, setDrawerSetId] = useState<string | null>(null);
 
-  // Hanya set yang saat ini berada di Instalasi CSSD
-  const setsInCssd = useMemo(
-    () => instrumentSets.filter((s) => s.currentUnitId === 'unit-cssd'),
-    [instrumentSets]
+  // Qty input per alat satuan saat proses (Mulai Proses / Tandai Steril)
+  const [singleQtyDraft, setSingleQtyDraft] = useState<Record<string, number>>(
+    {}
   );
+
+  const cssdUnitId = useMemo(() => findCssdUnitId(units), [units]);
+
+  // Hanya set yang saat ini berada di Instalasi CSSD (dinamis berdasarkan code === 'CSSD')
+  const setsInCssd = useMemo(() => {
+    if (!cssdUnitId) return [];
+    return instrumentSets.filter((s) => sameId(s.currentUnitId, cssdUnitId));
+  }, [instrumentSets, cssdUnitId]);
 
   const countDirtyOrIssue = useMemo(
     () =>
@@ -91,9 +107,70 @@ export const ProcessingPage: React.FC = () => {
     });
   }, [setsInCssd, filter, search]);
 
+  // Antrean Alat Satuan di CSSD
+  const singleDirtyTotal = useMemo(
+    () => singleInstruments.reduce((sum, s) => sum + s.dirtyStock, 0),
+    [singleInstruments]
+  );
+
+  const singleProcessingTotal = useMemo(
+    () => singleInstruments.reduce((sum, s) => sum + s.processingStock, 0),
+    [singleInstruments]
+  );
+
+  const filteredSingleInstruments = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return singleInstruments.filter((s) => {
+      if (filter === 'QUEUE') {
+        if (s.dirtyStock <= 0 && s.processingStock <= 0) return false;
+      } else if (filter === 'DIRTY') {
+        if (s.dirtyStock <= 0) return false;
+      } else if (filter === 'IN_PROCESSING') {
+        if (s.processingStock <= 0) return false;
+      } else if (filter === 'STERILE') {
+        if (s.sterileStock <= 0) return false;
+      }
+
+      if (!q) return true;
+      return (
+        s.code.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.brand.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+      );
+    });
+  }, [singleInstruments, filter, search]);
+
+  const handleStartSingleProcessing = (id: string, maxDirty: number) => {
+    const qty = Math.min(maxDirty, Math.max(1, singleQtyDraft[id] ?? maxDirty));
+    processSingleInstrumentStage(id, 'START_PROCESSING', qty);
+    setSingleQtyDraft((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const handleMarkSingleSterile = (id: string, maxProcessing: number) => {
+    const qty = Math.min(
+      maxProcessing,
+      Math.max(1, singleQtyDraft[id] ?? maxProcessing)
+    );
+    processSingleInstrumentStage(
+      id,
+      'MARK_STERILE',
+      qty,
+      expiryDate || getDefaultExpiryDate(30)
+    );
+    setSingleQtyDraft((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
   return (
     <div className="space-y-5">
-      {/* Ringkasan Antrean Kerja CSSD */}
       <div className="grid gap-3 sm:grid-cols-3">
         <button
           type="button"
@@ -110,6 +187,11 @@ export const ProcessingPage: React.FC = () => {
           </div>
           <div className="mt-1.5 text-2xl font-bold text-amber-700">
             {countDirtyOrIssue}
+            {singleDirtyTotal > 0 && (
+              <span className="ml-2 text-xs font-semibold text-amber-600">
+                (+{singleDirtyTotal} satuan)
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-slate-500">
             Kotor, Tidak Lengkap, atau Kedaluwarsa
@@ -131,6 +213,11 @@ export const ProcessingPage: React.FC = () => {
           </div>
           <div className="mt-1.5 text-2xl font-bold text-[#1D6FD8]">
             {countInProcessing}
+            {singleProcessingTotal > 0 && (
+              <span className="ml-2 text-xs font-semibold text-blue-600">
+                (+{singleProcessingTotal} satuan)
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-slate-500">
             Siap ditandai steril setelah selesai siklus
@@ -159,7 +246,6 @@ export const ProcessingPage: React.FC = () => {
         </button>
       </div>
 
-      {/* Filter Tab, Pencarian & Tanggal Kedaluwarsa Default */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -209,14 +295,14 @@ export const ProcessingPage: React.FC = () => {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari kode / nama set..."
+              placeholder="Cari kode, nama, atau merk..."
               className="w-full rounded-lg border border-slate-300 py-1.5 pl-8 pr-3 text-xs focus:border-[#1D6FD8] focus:outline-none"
             />
           </div>
         </div>
       </div>
 
-      {/* Daftar Antrean Proses & Sterilisasi */}
+      {/* TABEL 1: DAFTAR SET DI RUANG CSSD */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <div className="border-b border-slate-200 px-4 py-3 text-sm font-bold text-[#0F2C69]">
           Daftar Set di Ruang CSSD ({filteredSets.length})
@@ -245,8 +331,8 @@ export const ProcessingPage: React.FC = () => {
                 </tr>
               ) : (
                 filteredSets.map((s) => {
-                  const comps = setComponents.filter(
-                    (c) => c.instrumentSetId === s.id
+                  const comps = setComponents.filter((c) =>
+                    sameId(c.instrumentSetId, s.id)
                   );
                   return (
                     <tr key={s.id} className="hover:bg-slate-50">
@@ -321,6 +407,164 @@ export const ProcessingPage: React.FC = () => {
                             <Eye className="h-3.5 w-3.5 text-[#1D6FD8]" />
                             Isi Set
                           </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* TABEL 2: ANTREAN STERILISASI ALAT SATUAN (PER MERK) */}
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-bold text-[#0F2C69]">
+            <Wrench className="h-4 w-4 text-cyan-600" />
+            Proses Sterilisasi Alat Satuan / Lepas ({filteredSingleInstruments.length})
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Kotor: <strong>{singleDirtyTotal}</strong> • Sedang Proses:{' '}
+            <strong>{singleProcessingTotal}</strong>
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 uppercase text-slate-500">
+              <tr>
+                <th className="px-4 py-3">Kode / Nama Alat &amp; Merk</th>
+                <th className="px-4 py-3 text-center">Kotor</th>
+                <th className="px-4 py-3 text-center">Diproses</th>
+                <th className="px-4 py-3 text-center">Steril Siap</th>
+                <th className="px-4 py-3">Masa Steril</th>
+                <th className="px-4 py-3 text-right">Aksi Proses CSSD</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredSingleInstruments.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-4 py-8 text-center text-slate-400"
+                  >
+                    Tidak ada alat satuan pada filter ini.
+                  </td>
+                </tr>
+              ) : (
+                filteredSingleInstruments.map((item) => {
+                  const defaultQty =
+                    item.dirtyStock > 0
+                      ? item.dirtyStock
+                      : item.processingStock > 0
+                        ? item.processingStock
+                        : 1;
+                  const inputQty = singleQtyDraft[item.id] ?? defaultQty;
+
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-bold text-slate-800">
+                            {item.code}
+                          </span>
+                          <CssdBadge label={item.brand} tone="blue" />
+                        </div>
+                        <div className="font-medium text-slate-900">
+                          {item.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {item.category} • Satuan: {item.unitMeasure}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        <span
+                          className={`font-bold ${
+                            item.dirtyStock > 0
+                              ? 'text-amber-700'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {item.dirtyStock}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        <span
+                          className={`font-bold ${
+                            item.processingStock > 0
+                              ? 'text-[#1D6FD8]'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {item.processingStock}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-center font-bold text-[#2E8B57]">
+                        {item.sterileStock}
+                      </td>
+                      <td className="px-4 py-3">
+                        <ExpiryBadge expiredAt={item.sterileExpiredAt} />
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {(item.dirtyStock > 0 ||
+                            item.processingStock > 0) && (
+                            <input
+                              type="number"
+                              min={1}
+                              max={Math.max(
+                                item.dirtyStock,
+                                item.processingStock,
+                                1
+                              )}
+                              value={inputQty}
+                              onChange={(e) =>
+                                setSingleQtyDraft((prev) => ({
+                                  ...prev,
+                                  [item.id]: Math.max(
+                                    1,
+                                    Number(e.target.value) || 1
+                                  ),
+                                }))
+                              }
+                              title="Jumlah alat yang diproses"
+                              className="w-14 rounded-lg border border-slate-300 px-2 py-1 text-center text-xs font-semibold"
+                            />
+                          )}
+
+                          {item.dirtyStock > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleStartSingleProcessing(
+                                  item.id,
+                                  item.dirtyStock
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                            >
+                              <Flame className="h-3.5 w-3.5" />
+                              Mulai Proses
+                            </button>
+                          )}
+
+                          {item.processingStock > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleMarkSingleSterile(
+                                  item.id,
+                                  item.processingStock
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#2E8B57] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#246E45]"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              Tandai Steril
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

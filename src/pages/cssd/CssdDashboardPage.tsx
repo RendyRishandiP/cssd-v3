@@ -19,6 +19,11 @@ import {
 import { SetDetailDrawer } from '../../components/cssd/SetDetailDrawer';
 import { useCssdStore } from '../../store/useCssdStore';
 import type { InstrumentSetStatus } from '../../types/cssd';
+import {
+  findCssdUnitId,
+  findUnitById,
+  sameId,
+} from '../../utils/cssdHelpers';
 
 type DashboardFilter = 'ALL' | 'STERILE' | 'PROCESSING' | 'ISSUE' | 'EXPIRY';
 
@@ -36,13 +41,14 @@ export const CssdDashboardPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [drawerSetId, setDrawerSetId] = useState<string | null>(null);
 
-  const sterileInCssd = useMemo(
-    () =>
-      instrumentSets.filter(
-        (s) => s.currentUnitId === 'unit-cssd' && s.status === 'STERILE'
-      ),
-    [instrumentSets]
-  );
+  const cssdUnitId = useMemo(() => findCssdUnitId(units), [units]);
+
+  const sterileInCssd = useMemo(() => {
+    if (!cssdUnitId) return [];
+    return instrumentSets.filter(
+      (s) => sameId(s.currentUnitId, cssdUnitId) && s.status === 'STERILE'
+    );
+  }, [instrumentSets, cssdUnitId]);
 
   const processingOrDirty = useMemo(
     () =>
@@ -61,9 +67,7 @@ export const CssdDashboardPage: React.FC = () => {
     () =>
       instrumentSets.filter((s) => {
         const days = getExpiryDaysLeft(s.sterileExpiredAt);
-        return (
-          s.status === 'EXPIRED' || (days !== null && days <= 7)
-        );
+        return s.status === 'EXPIRED' || (days !== null && days <= 7);
       }),
     [instrumentSets]
   );
@@ -76,7 +80,11 @@ export const CssdDashboardPage: React.FC = () => {
   const filteredSets = useMemo(() => {
     const q = search.trim().toLowerCase();
     return instrumentSets.filter((s) => {
-      if (filter === 'STERILE' && s.status !== 'STERILE') return false;
+      if (filter === 'STERILE') {
+        if (!cssdUnitId || !sameId(s.currentUnitId, cssdUnitId) || s.status !== 'STERILE') {
+          return false;
+        }
+      }
       if (
         filter === 'PROCESSING' &&
         s.status !== 'IN_PROCESSING' &&
@@ -87,13 +95,12 @@ export const CssdDashboardPage: React.FC = () => {
       if (filter === 'ISSUE' && s.status !== 'INCOMPLETE') return false;
       if (filter === 'EXPIRY') {
         const days = getExpiryDaysLeft(s.sterileExpiredAt);
-        const isAlert =
-          s.status === 'EXPIRED' || (days !== null && days <= 7);
+        const isAlert = s.status === 'EXPIRED' || (days !== null && days <= 7);
         if (!isAlert) return false;
       }
 
       if (!q) return true;
-      const unit = units.find((u) => u.id === s.currentUnitId);
+      const unit = findUnitById(units, s.currentUnitId);
       return (
         s.code.toLowerCase().includes(q) ||
         s.name.toLowerCase().includes(q) ||
@@ -102,7 +109,7 @@ export const CssdDashboardPage: React.FC = () => {
         (unit?.name.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [instrumentSets, filter, search, units]);
+  }, [instrumentSets, filter, search, units, cssdUnitId]);
 
   const recentTransactions = useMemo(
     () => handoverTransactions.slice(0, 5),
@@ -113,7 +120,7 @@ export const CssdDashboardPage: React.FC = () => {
     setId: string,
     nextStatus: InstrumentSetStatus
   ) => {
-    const currentSet = instrumentSets.find((item) => item.id === setId);
+    const currentSet = instrumentSets.find((item) => sameId(item.id, setId));
     const nextExpiry =
       nextStatus === 'STERILE' && !currentSet?.sterileExpiredAt
         ? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
@@ -167,7 +174,7 @@ export const CssdDashboardPage: React.FC = () => {
             {processingOrDirty.length}
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            Dekontaminasi, packing & autoclave
+            Dekontaminasi, packing &amp; autoclave
           </div>
         </button>
 
@@ -273,9 +280,9 @@ export const CssdDashboardPage: React.FC = () => {
                 </tr>
               ) : (
                 filteredSets.map((s) => {
-                  const unit = units.find((u) => u.id === s.currentUnitId);
-                  const comps = setComponents.filter(
-                    (c) => c.instrumentSetId === s.id
+                  const unit = findUnitById(units, s.currentUnitId);
+                  const comps = setComponents.filter((c) =>
+                    sameId(c.instrumentSetId, s.id)
                   );
                   return (
                     <tr key={s.id} className="hover:bg-slate-50">
@@ -345,34 +352,40 @@ export const CssdDashboardPage: React.FC = () => {
           Aktivitas Serah-Terima Terbaru
         </div>
         <div className="divide-y divide-slate-100">
-          {recentTransactions.map((trx) => {
-            const fromU = units.find((u) => u.id === trx.fromUnitId);
-            const toU = units.find((u) => u.id === trx.toUnitId);
-            return (
-              <div
-                key={trx.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
-              >
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono font-bold text-slate-900">
-                      {trx.transactionNo}
-                    </span>
-                    <TransactionTypeBadge type={trx.transactionType} />
-                    <TransactionStatusBadge status={trx.status} />
+          {recentTransactions.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-slate-400">
+              Belum ada aktivitas serah-terima tercatat.
+            </div>
+          ) : (
+            recentTransactions.map((trx) => {
+              const fromU = findUnitById(units, trx.fromUnitId);
+              const toU = findUnitById(units, trx.toUnitId);
+              return (
+                <div
+                  key={trx.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold text-slate-900">
+                        {trx.transactionNo}
+                      </span>
+                      <TransactionTypeBadge type={trx.transactionType} />
+                      <TransactionStatusBadge status={trx.status} />
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {fromU?.code ?? '-'} → {toU?.code ?? '-'} • Serah:{' '}
+                      <strong>{trx.handedOverBy}</strong> • Terima:{' '}
+                      <strong>{trx.receivedBy}</strong>
+                    </div>
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    {fromU?.code} → {toU?.code} • Serah:{' '}
-                    <strong>{trx.handedOverBy}</strong> • Terima:{' '}
-                    <strong>{trx.receivedBy}</strong>
+                    {new Date(trx.transactionAt).toLocaleString('id-ID')}
                   </div>
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  {new Date(trx.transactionAt).toLocaleString('id-ID')}
-                </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       </div>
 

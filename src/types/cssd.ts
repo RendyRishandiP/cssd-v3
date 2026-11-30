@@ -4,6 +4,8 @@
 // 1. ENUM & UNION TYPES
 // ==========================================
 
+export type EntityId = string | number;
+
 export type UserRole = 'ADMIN' | 'CSSD' | 'UNIT';
 
 export type UnitCategory =
@@ -38,7 +40,10 @@ export type TransactionStatus =
   | 'COMPLETED_WITH_DISCREPANCY' // Selesai, namun ditemukan selisih/kekurangan item
   | 'CANCELLED';
 
-export type HandoverItemType = 'SET_COMPONENT' | 'BMHP';
+export type HandoverItemType =
+  | 'SET_COMPONENT'
+  | 'BMHP'
+  | 'SINGLE_INSTRUMENT';
 
 export type ItemCondition = 'GOOD' | 'DAMAGED' | 'MISSING';
 
@@ -78,7 +83,7 @@ export interface User {
 }
 
 // ==========================================
-// 3. MASTER DATA (UNITS, SETS, COMPONENTS, BMHP)
+// 3. MASTER DATA (UNITS, SETS, COMPONENTS, BMHP, SINGLE INSTRUMENTS)
 // ==========================================
 
 export interface Unit {
@@ -98,8 +103,8 @@ export interface InstrumentSet {
   category: string;
   status: InstrumentSetStatus;
   currentUnitId: string;
-  ownershipType?: SetOwnershipType; // 'CSSD' (default) atau 'UNIT' (milik ruangan/unit)
-  ownerUnitId?: string | null;      // Diisi unit pemilik jika ownershipType === 'UNIT'
+  ownershipType?: SetOwnershipType;
+  ownerUnitId?: string | null;
   sterileExpiredAt: string | null;
   notes: string | null;
   isActive: boolean;
@@ -134,6 +139,26 @@ export interface BmhpItem {
   updatedAt: string;
 }
 
+export interface SingleInstrument {
+  id: string;
+  code: string;
+  name: string;
+  brand: string;
+  category: string;
+  unitMeasure: string;
+  sterileStock: number;
+  inUseStock: number;
+  dirtyStock: number;
+  processingStock: number;
+  totalStock: number;
+  minStock: number;
+  sterileExpiredAt: string | null;
+  notes: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 // ==========================================
 // 4. TRANSAKSI SERAH-TERIMA & APPROVAL 2 ARAH
 // ==========================================
@@ -160,7 +185,6 @@ export interface HandoverTransaction {
   cssdApprovedAt?: string | null;
   unitApprovedBy?: string | null;
   unitApprovedAt?: string | null;
-  // Pelacakan susulan selisih di transaksi/blanko yang sama
   pendingFollowUpBy?: string | null;
   pendingFollowUpAt?: string | null;
   createdByUserId: string;
@@ -175,10 +199,12 @@ export interface HandoverTransactionItem {
   instrumentSetId: string | null;
   setComponentId: string | null;
   bmhpItemId: string | null;
+  singleInstrumentId?: string | null;
   itemNameSnapshot: string;
   expectedQty: number;
   submittedQty: number;
   discrepancyQty: number;
+  pendingFollowUpQty?: number;
   isChecked: boolean;
   itemCondition: ItemCondition;
   notes: string | null;
@@ -239,6 +265,7 @@ export interface CssdStateData {
   instrumentSets: InstrumentSet[];
   setComponents: SetComponent[];
   bmhpItems: BmhpItem[];
+  singleInstruments?: SingleInstrument[];
   handoverTransactions: HandoverTransaction[];
   handoverTransactionItems: HandoverTransactionItem[];
 }
